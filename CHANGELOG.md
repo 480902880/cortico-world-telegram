@@ -1,5 +1,32 @@
 # CHANGELOG
 
+## 0.45.0 — 模型自适应直听语音 + 群聊与发送体验全面升级
+
+### 模型自适应能力（零新增硬开关）
+- **原生语音/音频自适应直听**：入站语音条（`voice`）与音频（`audio`）实时探测当前活跃模型的 `host.modelFacts.accepts(mime)` 能力，不新增硬性开关：
+  - 当前模型支持音频输入（如 Gemini）且未超出 `maxMediaBytes` 时，自动通过 `MtprotoClient.fetchAudio()` 附带音频字节给模型直接听懂；
+  - 切换到不支持音频的模型（如 DeepSeek / GLM）时自动跳过下载（零浪费流量），且 `{{telegram.media}}` 立即失效缓存并如实告知模型当前无法听清语音；
+  - `telegram_download_media` 同样兼容 `audio/opus` → `audio/ogg` 归一化，音频模型手动下载也能直接附带。
+- **动态输入状态（复用现有 `typingIndicator` 隐私开关）**：`sendTyping(chat, action, topicId)` 按实际发送动作自动上报对应状态——文字用「正在输入」、语音条用「正在录音」、图片/相册用「正在发送图片」、视频/GIF 用「正在发送视频」、文件用「正在发送文件」、贴纸用「正在挑选贴纸」，并支持论坛话题 `topMsgId`。
+- **原生可点击 `@提及` 与超长消息自动分段**：新增 [src/mtproto/text.ts](src/mtproto/text.ts)，`telegram_send_message` 自动将 `[显示名](tg://user?id=数字ID)` 解析为 MTProto 原生 `Api.InputMessageEntityMentionName`（解析不到实体时平滑降级为纯显示名），并按 Telegram 4096 字符上限自动分段（优先段落/句末断句、不劈开 emoji 代理对、不切断提及区间、后续分段保留 `topic` 归属）。
+
+### 核心 Bug 修复与体验优化
+- **消除语音/文件发送工具幻觉**：修正 `telegram_send_media` 参数描述中误导性的 `requires .ogg/.opus`（明确说明 `.wav/.mp3` 等会自动由 ffmpeg 转码，并明示不存在 `telegram_send_voice` / `telegram_send_file`）；修正 `{{telegram.media}}` 仅检查配置字符串而忽略系统 `PATH` 上 `ffmpeg` 的问题（改为调用真实 `ffmpegAvailable()` 探测）；在 `src/prompt/ENV_PROMPT.md` 顶部补充发送速查表并改写语音规则随 `{{telegram.media}}` 实时联动。
+- **修复白名单群未命中触发条件的消息被静默丢弃**：`gate()` 拆分 `archiveOnly` 标志，白名单群里未 `@` / 未回复机器人的消息改为以 `{ deliver: false }` 静默归档入库（不下载媒体、不唤醒模型、不花 token），保留连贯群聊上下文；同步让 `handleEdit()` 遵循 `groupTrigger`，避免群里无关消息编辑频繁唤醒模型。
+- **补全发送者昵称与表情反应人名**：在 `MtprotoClient` 新增有界 `userNameCache`（从 `me` / `dialogs` / `contacts` / `participants` / `userInfo` / `history` / `search` / `NewMessage` 实体与异步预热填充），群消息、引用正文与表情反应不再退回裸数字 ID。
+- **持久化自身消息 ID（重启不失忆）**：`StateStore`（`state.json`）向后兼容新增每会话 `ownIds` 列表（默认保留最近 100 条，`bump()` 保留不覆盖）；重启后别人回复机器人旧消息或给旧消息点表情仍能准确唤醒。对超出窗口的更早消息，群内 `mention_or_reply` 触发还会自动回查被引用消息的 `out === true` 兜底。
+- **补齐私聊/基础群撤回监听**：MTProto 的 `UpdateDeleteMessages` 在私聊与基础群中不含 `peer`，新增有界 `msgChatMap` 反查所属会话，撤回通知不再漏报。
+- **媒体 / 相册 / 贴纸 / GIF 全系支持引用与论坛话题**：保持 47 个工具名完全向后兼容，为 `telegram_send_media`、`telegram_send_album`、`telegram_send_gif` 补齐可选 `reply_to` 与 `topic` 参数，为 `telegram_send_sticker` 补齐可选 `topic` 参数。
+- **修复多处细节问题**：
+  - `resolveChat()` 与 `runCatchUp()` 对 `-100…` 超级群 ID 优先查询 `client.knownChatKind(id)`，不再一律硬判为 `channel`。
+  - 修复 `sendMedia()` / `sendLocalSticker()` 审批同步放行路径返回假 `messageId: 0` 的问题。
+  - 修复 `mediaBlobs()` 中 `autoImages=false` 误连带关闭缩略图与语音附件的问题。
+  - 修复 `src/config.ts` 注释中的控制字符错字。
+
+### 测试与文档
+- 新增 [tests/unit/text.test.ts](tests/unit/text.test.ts)（25 项单测覆盖 `@提及` UTF-16 偏移、emoji 代理对与跨段重算），扩充 `tests/unit/state-store.test.ts` 与 `tests/lifecycle.ts` 覆盖跨重启 `ownIds`、模型自适应听语音、群静默归档、动态输入状态与超级群判定（43 组单测 + 契约 + 市场自检 + 生命周期全通过）。
+- 同步更新 `README.md`、`SECURITY.md`、`src/prompt/ENV_PROMPT.md` 及 `docs/` 全部开发文档。
+
 ## 0.44.1 — 凭据保存与重启修复 + 路径归属校验加固
 
 ### 凭据与重启修复

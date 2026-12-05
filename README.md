@@ -38,7 +38,7 @@ Coopanion Core：人格 / 记忆 / 模型（原样复用，不改一行）
 
 | 工具 | 说明 |
 |---|---|
-| `telegram_send_message` | 发文字，可引用、可发到话题 |
+| `telegram_send_message` | 发文字，支持 `reply_to` / `topic`、>4096 字自动分段、`[名字](tg://user?id=ID)` 原生 `@提及` |
 | `telegram_read_messages` | 读最近消息，可按话题 |
 | `telegram_search_messages` | 会话内按关键词搜 |
 | `telegram_get_message` | 按 id 取单条 |
@@ -51,9 +51,9 @@ Coopanion Core：人格 / 记忆 / 模型（原样复用，不改一行）
 
 | 工具 | 说明 |
 |---|---|
-| `telegram_download_media` | 下载图片 / 视频 / 语音 / 文件；图片附给模型 |
-| `telegram_send_media` | 发本地文件；`as_voice` 用 ffmpeg 转语音条（ogg/opus） |
-| `telegram_send_album` | 2–10 张图一次发（相册） |
+| `telegram_download_media` | 下载图片 / 视频 / 语音 / 文件；图片及（模型支持时的）音频直接附给模型 |
+| `telegram_send_media` | 发本地文件（语音条 / 歌 / 图 / 视频 / 文件统一用它）；`as_voice` 自动用 ffmpeg 转 ogg/opus，支持 `reply_to` / `topic` |
+| `telegram_send_album` | 2–10 张图一次发（相册），支持 `reply_to` / `topic` |
 | `telegram_find_local_media` | 在配置的资源目录里找最近生成的文件 |
 | `telegram_register_local_media` | 登记别的 World 产出（必须落在授权目录内） |
 | `telegram_cleanup_media` | 清下载缓存（按小时 / 全清） |
@@ -63,12 +63,12 @@ Coopanion Core：人格 / 记忆 / 模型（原样复用，不改一行）
 | 工具 | 说明 |
 |---|---|
 | `telegram_search_stickers` / `telegram_get_sticker_set` | 搜包（文字或单个 emoji）/ 看包内清单 |
-| `telegram_send_sticker` | 发表情：来自 Telegram 包（序号或 emoji）**或**本地文件 |
+| `telegram_send_sticker` | 发表情：来自 Telegram 包（序号或 emoji）**或**本地文件，支持 `reply_to` / `topic` |
 | `telegram_list_stickers` | 列出两个来源：本地目录 / 已装包 |
 | `telegram_tag_local_stickers` | 给本地表情打语义标签（看图 → 写关键词和适用场景） |
 | `telegram_install_sticker_set` / `telegram_get_installed_stickers` | 装卸包 / 已装列表 |
 | `telegram_fave_sticker` / `telegram_get_favorite_stickers` | 收藏 / 收藏列表 |
-| `telegram_search_gifs` / `telegram_send_gif` | 走 @gif 内联机器人，**中文能搜** |
+| `telegram_search_gifs` / `telegram_send_gif` | 走 @gif 内联机器人，**中文能搜**，支持 `reply_to` / `topic` |
 
 ### 日常整理
 
@@ -78,7 +78,11 @@ Coopanion Core：人格 / 记忆 / 模型（原样复用，不改一行）
 ### 自动做的事（不需要工具）
 
 - **自动跟随系统代理**：Clash / v2rayN 等打开「系统代理」即可登录与长期收发，**无需开启虚拟网卡 / TUN**；同时支持 `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` 环境变量，中途开关代理重连时自动感知
+- **模型自适应直听语音/音频（无需硬开关）**：实时探测当前活跃模型是否支持音频输入——支持音频的模型（如 Gemini）收到未超限语音/音频会自动附带直听；不支持音频的模型自动跳过下载并实时更新 `{{telegram.media}}` 提示，中途切换模型立刻生效
 - **收到图片自动附给模型看**；视频 / 动态 GIF / 动态贴纸 / 文件附**缩略图**（不下载整段）
+- **原生 `@提及` 与超长消息自动分段**：`[显示名](tg://user?id=ID)` 自动转为可点击的 Telegram 原生提及实体；超过 4096 字自动按段落/句末切分发送（不劈开 emoji、不丢话题归属）
+- **群聊静默归档 + 人名补全 + 重启不失忆**：白名单群未触发唤醒的消息静默入库（`deliver: false`，保留上下文不花 token）；自动缓存联系人/群成员昵称；自身消息 ID 持久化进 `state.json`，重启后回复旧消息或点表情依然能准确唤醒
+- **动态输入状态**：开启「回复前显示正在输入」后，发送前自动按内容类型上报「正在输入 / 正在录音 / 正在发图 / 发视频 / 发文件 / 挑贴纸」
 - **消息合并窗口**：同一会话连发时按窗口合并成一条事件
 - **发送限流**：每会话 1 秒 / 全局 20 条每分钟（并发自动排队）
 - **FloodWait**：≤60 秒等一次重试，>60 秒如实报错
@@ -173,8 +177,8 @@ npm run describe      # 生成 describe.json
 
 - **主人**：主人 Telegram ID（用于接收告警通知与敏感操作审批确认）
 - **监听范围**：你在手机版/电脑版上发的消息（忽略 / 只记录 / 照常处理）、群里什么时候理人（`@ 或回复` / `只认 @` / `只认白名单那个人` / `每条都理`）、断线补课
-- **媒体**：图片自动附给模型、视频/文件缩略图、附件体积上限（**MB**）
-- **隐私**：在线状态（保持沉默 / 显示在线）、自动标已读、发送「正在输入」、审计日志（`audit.jsonl`，默认关）
+- **媒体**：图片自动附给模型、视频/文件缩略图、附件体积上限（**MB**，同时约束直看图片与模型自适应直听音频）
+- **隐私**：在线状态（保持沉默 / 显示在线）、自动标已读、发送动态输入状态（正在输入 / 录音 / 发图等）、审计日志（`audit.jsonl`，默认关）
 - **合并窗口**、**会话页默认历史条数**
 - **4 个确认策略**：删除消息、增删联系人、拉黑、白名单私聊发文件
   —— 每个可选 `允许（不询问）` / `先问我`（主人私聊自然语言回复「可以 / 不行 / 随便你」或 `!ok`）/ `不允许`
@@ -188,7 +192,7 @@ npm run describe      # 生成 describe.json
 ```
 <Coopanion>/data/home/companion/data/telegram/
 ├─ session.txt        StringSession（0600，等于账号控制权，别外传）
-├─ state.json         每个会话的 lastSeenId
+├─ state.json         每个会话的 lastSeenId 与最近自身消息 id（补课与跨重启识别用）
 ├─ instance.lock      双开保护
 ├─ resources.json     本地资源登记索引
 ├─ sticker-tags.json  本地表情的语义标签

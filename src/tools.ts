@@ -60,7 +60,7 @@ export interface ToolDeps {
   sendSticker(
     chat: ChatRef,
     shortName: string,
-    opts: { index?: number; emoji?: string; replyToId?: number },
+    opts: { index?: number; emoji?: string; replyToId?: number; topicId?: number },
   ): Promise<{ messageId: number; note?: string }>;
   faveSticker(
     shortName: string,
@@ -85,8 +85,17 @@ export interface ToolDeps {
     saved: number;
   };
   searchGifs(query: string, limit: number): Promise<GifResult[]>;
-  sendGif(chat: ChatRef, query: string, index: number): Promise<{ messageId: number; title?: string }>;
-  sendLocalSticker(chat: ChatRef, filePath: string, opts: { emoji?: string; replyToId?: number }): Promise<{ messageId: number; form?: string; pendingMessage?: string }>;
+  sendGif(
+    chat: ChatRef,
+    query: string,
+    index: number,
+    opts?: { replyToId?: number; topicId?: number },
+  ): Promise<{ messageId: number; title?: string }>;
+  sendLocalSticker(
+    chat: ChatRef,
+    filePath: string,
+    opts: { emoji?: string; replyToId?: number; topicId?: number },
+  ): Promise<{ messageId: number; form?: string; pendingMessage?: string }>;
   /** 装卸贴纸包（直接执行，不再走审批）。 */
   installStickerSet(shortName: string, install: boolean): Promise<OpOutcome>;
   // ── S-02 主人身份 ──────────────────────────────────────
@@ -113,8 +122,13 @@ export interface ToolDeps {
     chat: ChatRef,
     messageId: number,
   ): Promise<{ path: string; bytes: number; mime?: string; blob?: { bytes: Uint8Array; mime: string; name: string } }>;
-  /** 发送本地文件。 */
-  sendAlbum(chat: ChatRef, filePaths: string[], caption?: string): Promise<AlbumOutcome>;
+  /** 发送相册（2–10 个文件）。 */
+  sendAlbum(
+    chat: ChatRef,
+    filePaths: string[],
+    caption?: string,
+    opts?: { replyToId?: number; topicId?: number },
+  ): Promise<AlbumOutcome>;
   /** 手动清理媒体缓存；hours 省略时用配置，all=true 清空。 */
   cleanupMedia(opts: { hours?: number; all?: boolean }): Promise<{
     removed: number;
@@ -132,7 +146,7 @@ export interface ToolDeps {
   sendMedia(
     chat: ChatRef,
     filePath: string,
-    opts: { caption?: string; asVoice?: boolean },
+    opts: { caption?: string; asVoice?: boolean; replyToId?: number; topicId?: number },
   ): Promise<MediaOutcome>;
 }
 
@@ -148,14 +162,15 @@ const STATUS_DECL: Omit<ToolDef, 'handler'> = {
 const SEND_DECL: Omit<ToolDef, 'handler'> = {
   name: 'telegram_send_message',
   description:
-    'Send a text message as this Telegram account. `to` is a numeric chat id (negative for groups '
-    + 'and channels). Use `reply_to` to quote a specific message in the same chat.',
+    'Send a text message as this Telegram account. `to` accepts a numeric chat id (negative for groups/channels), '
+    + '@username, or name. Long messages (>4096 chars) are split automatically. '
+    + 'Use `[DisplayName](tg://user?id=123456)` to produce a native clickable Telegram @mention.',
   tags: ['speak'],
   parameters: {
     type: 'object',
     properties: {
-      to: { type: 'string', description: 'Numeric chat id, e.g. 123456789 or -1001234567890.' },
-      text: { type: 'string', description: 'Message body. Plain text unless it looks like markup.' },
+      to: { type: 'string', description: 'Chat id (e.g. 123456789 or -1001234567890), @username, or name.' },
+      text: { type: 'string', description: 'Plain text body (other Markdown is NOT parsed, except `[name](tg://user?id=123456)` for native @mentions).' },
       reply_to: { type: 'integer', description: 'Quote this message id in the same chat.' },
       topic: { type: 'integer', description: 'Forum topic id (top message id of the topic).' },
     },
@@ -187,12 +202,12 @@ const DOWNLOAD_DECL: Omit<ToolDef, 'handler'> = {
   name: 'telegram_download_media',
   description:
     'Download the media attached to one Telegram message (photo, video, audio, voice, document) to local disk. '
-    + 'Images are also attached to the result so you can look at them directly.',
+    + 'Images (and audio/voice notes when the active model accepts audio) are attached to the result directly.',
   tags: ['read'],
   parameters: {
     type: 'object',
     properties: {
-      chat: { type: 'string', description: 'Numeric chat id the message belongs to.' },
+      chat: { type: 'string', description: 'Chat id, @username, or name the message belongs to.' },
       message_id: { type: 'integer', description: 'Message id (see the #id prefix from telegram_read_messages).' },
     },
     required: ['chat', 'message_id'],
@@ -203,16 +218,19 @@ const DOWNLOAD_DECL: Omit<ToolDef, 'handler'> = {
 const SEND_MEDIA_DECL: Omit<ToolDef, 'handler'> = {
   name: 'telegram_send_media',
   description:
-    'Send a local file as this Telegram account: photo, video, audio or document. '
-    + 'Set as_voice=true for an audio file to be sent as a voice message (requires .ogg/.opus).',
+    'Send a local file as this Telegram account: voice message, song/audio, photo, video, or document. '
+    + 'Use THIS tool for voice notes and files (there is no telegram_send_voice or telegram_send_file tool). '
+    + 'Set as_voice=true to send as a Telegram voice note — .wav/.mp3/etc. are automatically converted to .ogg/.opus via ffmpeg.',
   tags: ['speak'],
   parameters: {
     type: 'object',
     properties: {
-      to: { type: 'string', description: 'Numeric chat id.' },
+      to: { type: 'string', description: 'Chat id, @username, or name.' },
       file_path: { type: 'string', description: 'Absolute path, a path relative to the bot workspace (deployment/workspace), or a log:/mem: blob handle.' },
       caption: { type: 'string', description: 'Optional caption shown with the media.' },
-      as_voice: { type: 'boolean', description: 'Send as a voice message (ogg/opus only).' },
+      as_voice: { type: 'boolean', description: 'Send as a Telegram voice note (auto-converts .wav/.mp3/etc. to ogg/opus via ffmpeg).' },
+      reply_to: { type: 'integer', description: 'Quote this message id in the same chat.' },
+      topic: { type: 'integer', description: 'Forum topic id (top message id of the topic).' },
     },
     required: ['to', 'file_path'],
     additionalProperties: false,
@@ -468,6 +486,7 @@ const SEND_STICKER_DECL: Omit<ToolDef, 'handler'> = {
       emoji: { type: 'string', description: 'Pick the first sticker with this emoji instead of an index.' },
       local_path: { type: 'string', description: 'Local sticker file path (source b).' },
       reply_to: { type: 'integer', description: 'Quote this message id.' },
+      topic: { type: 'integer', description: 'Forum topic id (top message id of the topic).' },
     },
     required: ['to'],
     additionalProperties: false,
@@ -501,6 +520,8 @@ const SEND_GIF_DECL: Omit<ToolDef, 'handler'> = {
       to: { type: 'string', description: 'Chat id, @username or name.' },
       query: { type: 'string', description: 'Same query you searched with.' },
       index: { type: 'integer', minimum: 0, description: 'Result index (0-based, default 0).' },
+      reply_to: { type: 'integer', description: 'Quote this message id.' },
+      topic: { type: 'integer', description: 'Forum topic id (top message id of the topic).' },
     },
     required: ['to', 'query'],
     additionalProperties: false,
@@ -753,6 +774,8 @@ const ALBUM_DECL: Omit<ToolDef, 'handler'> = {
       to: { type: 'string', description: 'Chat id, @username or name.' },
       file_paths: { type: 'string', description: 'Comma or newline separated paths (2–10).' },
       caption: { type: 'string', description: 'Caption for the album.' },
+      reply_to: { type: 'integer', description: 'Quote this message id.' },
+      topic: { type: 'integer', description: 'Forum topic id (top message id of the topic).' },
     },
     required: ['to', 'file_paths'],
     additionalProperties: false,
@@ -1269,9 +1292,9 @@ export function createTools(deps: ToolDeps): ToolDef[] {
           const size = `${got.bytes} 字节`;
           const head = `[已下载 #${messageId} → ${got.path}（${size}${got.mime ? `，${got.mime}` : ''}）]`;
           if (!got.blob) {
-            const why = got.mime?.startsWith('image/')
-              ? '图片过大或当前模型不吃这个格式，未附加预览'
-              : '非图片，未附加预览';
+            const why = got.mime?.startsWith('image/') || got.mime?.startsWith('audio/')
+              ? '附件过大或当前模型不支持这个格式，未直接附带'
+              : '非图片/音频，未直接附带';
             return `${head}\n${why}；可以把它作为文件路径继续处理。`;
           }
           return { text: head, blobs: [{ bytes: got.blob.bytes, mime: got.blob.mime, name: got.blob.name }] };
@@ -1290,10 +1313,14 @@ export function createTools(deps: ToolDeps): ToolDef[] {
         const asVoice = args.as_voice === true;
         // 非 ogg/opus 会先用本机 ffmpeg 转码；没有 ffmpeg 时由实现层给出明确失败
         const caption = typeof args.caption === 'string' ? args.caption : undefined;
+        const replyTo = Number(args.reply_to);
+        const topic = Number(args.topic);
         try {
           const out = await deps.sendMedia(resolved.chat, filePath, {
             ...(caption ? { caption } : {}),
             ...(asVoice ? { asVoice: true } : {}),
+            ...(Number.isFinite(replyTo) && replyTo > 0 ? { replyToId: replyTo } : {}),
+            ...(Number.isFinite(topic) && topic > 0 ? { topicId: topic } : {}),
           });
           if (out.kind === 'pending') return out.message;
           if (out.kind === 'denied') return fail(out.message);
@@ -1472,7 +1499,11 @@ export function createTools(deps: ToolDeps): ToolDef[] {
         const shortName = typeof args.short_name === 'string' ? args.short_name.trim() : '';
         const emoji = typeof args.emoji === 'string' ? args.emoji.trim() : '';
         const replyTo = Number(args.reply_to);
-        const reply = Number.isFinite(replyTo) && replyTo > 0 ? { replyToId: replyTo } : {};
+        const topic = Number(args.topic);
+        const reply = {
+          ...(Number.isFinite(replyTo) && replyTo > 0 ? { replyToId: replyTo } : {}),
+          ...(Number.isFinite(topic) && topic > 0 ? { topicId: topic } : {}),
+        };
 
         if (localPath) {
           try {
@@ -1535,8 +1566,13 @@ export function createTools(deps: ToolDeps): ToolDef[] {
         const query = typeof args.query === 'string' ? args.query.trim() : '';
         if (!query) return fail('query 不能为空');
         const index = optionalNonNegativeInt(args.index) ?? 0;
+        const replyTo = Number(args.reply_to);
+        const topic = Number(args.topic);
         try {
-          const sent = await deps.sendGif(resolved.chat, query, index);
+          const sent = await deps.sendGif(resolved.chat, query, index, {
+            ...(Number.isFinite(replyTo) && replyTo > 0 ? { replyToId: replyTo } : {}),
+            ...(Number.isFinite(topic) && topic > 0 ? { topicId: topic } : {}),
+          });
           const id = sent.messageId > 0 ? ` #${sent.messageId}` : '（id 未确认）';
           return `[gif sent${id} → ${chatLabel(resolved.chat)}]${sent.title ? `（${sent.title}）` : ''}`;
         } catch (error) {
@@ -1644,8 +1680,13 @@ export function createTools(deps: ToolDeps): ToolDef[] {
         const resolved = await deps.resolveChat(args.to);
         if (!resolved.ok) return fail(resolved.error);
         const caption = typeof args.caption === 'string' ? args.caption : undefined;
+        const replyTo = Number(args.reply_to);
+        const topic = Number(args.topic);
         try {
-          const out = await deps.sendAlbum(resolved.chat, parsePaths(args.file_paths), caption);
+          const out = await deps.sendAlbum(resolved.chat, parsePaths(args.file_paths), caption, {
+            ...(Number.isFinite(replyTo) && replyTo > 0 ? { replyToId: replyTo } : {}),
+            ...(Number.isFinite(topic) && topic > 0 ? { topicId: topic } : {}),
+          });
           if (out.kind === 'pending') return out.message;
           if (out.kind === 'denied') return fail(out.message);
           const ids = out.messageIds.length ? ` #${out.messageIds.join(' #')}` : '（id 未确认）';

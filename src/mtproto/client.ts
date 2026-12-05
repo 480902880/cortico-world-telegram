@@ -21,10 +21,12 @@ import { reactionSummary } from './message-reactions.ts';
 import { Api, NewMessageEvent, StringSession, TelegramClient, forumTopics, networkExports, utilsApi } from './lib.ts';
 import { buildAutoProxyTransport, clearSystemProxyCache } from './proxy.ts';
 import { SentTracker } from './sent-tracker.ts';
+import { prepareTelegramChunks, type MentionSpan } from './text.ts';
 import type { Credentials } from './credentials.ts';
 import {
   UnsupportedError,
   type AccountInfo,
+  type ChatActionKind,
   type ChatInfo,
   type ChatKind,
   type ChatRef,
@@ -110,6 +112,10 @@ export class MtprotoClient implements MtprotoPort {
   private readonly idWaiters = new Map<string, (id: number) => void>();
   /** 已知会话类型缓存（用于区分 PeerChannel 是超级群还是广播频道）。 */
   private readonly chatKindCache = new Map<number, ChatKind>();
+  /** 已知用户/发送者显示名缓存（补全入站消息、引用与表情反应的 senderName/userName）。 */
+  private readonly userNameCache = new Map<number, string>();
+  /** 非频道会话的 messageId → ChatRef 索引（供无 peer 字段的 UpdateDeleteMessages 反查会话）。 */
+  private readonly msgChatMap = new Map<number, ChatRef>();
   /** 当前使用的 StringSession（登出/失效重登时会置空，避免复用到启动时的旧 session）。 */
   private sessionString: string | null;
   private revoked = false;
@@ -131,6 +137,76 @@ export class MtprotoClient implements MtprotoPort {
       if (oldest === undefined) break;
       this.chatKindCache.delete(oldest);
     }
+  }
+
+  /** 查询已知会话类型缓存（用于避免把 -100… 超级群误判成频道）。 */
+  knownChatKind(chatId: number): ChatKind | undefined {
+    return this.chatKindCache.get(chatId);
+  }
+
+  private rememberUserName(id: number | undefined, name: string | undefined): void {
+    if (!id || !Number.isFinite(id)) return;
+    const clean = (name ?? '').trim();
+    if (!clean) return;
+    this.userNameCache.set(id, clean);
+    while (this.userNameCache.size > 2000) {
+      const oldest = this.userNameCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.userNameCache.delete(oldest);
+    }
+  }
+
+  private rememberEntityName(entity: any): string | undefined {
+    if (!entity || typeof entity !== 'object') return undefined;
+    const name = entityDisplayName(entity);
+    if (!name) return undefined;
+    const rawId = Number(entity.id ?? 0);
+    if (Number.isFinite(rawId) && rawId > 0) {
+      // 普通用户实体 id 为正整数；群/频道实体若用 getPeerId 归一化也同时记一份
+      this.rememberUserName(rawId, name);
+      if (entity.className === 'Channel') this.rememberUserName(-1_000_000_000_000 - rawId, name);
+      else if (entity.className === 'Chat') this.rememberUserName(-rawId, name);
+    }
+    return name;
+  }
+
+  private rememberMsgChat(messageId: number, chat: ChatRef): void {
+    if (!Number.isFinite(messageId) || messageId <= 0) return;
+    // 频道/超级群的删除更新自带 channelId；私聊和基础群没有 peer 字段，且它们的 messageId 在账号内全局唯一
+    if (isChannelId(chat.id)) return;
+    this.msgChatMap.set(messageId, { id: chat.id, kind: chat.kind });
+    while (this.msgChatMap.size > 3000) {
+      const oldest = this.msgChatMap.keys().next().value;
+      if (oldest === undefined) break;
+      this.msgChatMap.delete(oldest);
+    }
+  }
+
+  private enrichMsg(raw: any, base: Msg, senderEntity?: any, chatEntity?: any): Msg {
+    const chatKind = this.resolveChatKind(raw, base.chatId, base.chatKind, chatEntity);
+    let senderName = base.senderName
+      ?? this.rememberEntityName(senderEntity)
+      ?? this.rememberEntityName(raw?.sender)
+      ?? this.rememberEntityName(raw?._sender);
+    if (!senderName && chatKind === 'user' && !base.out && chatEntity) {
+      senderName = this.rememberEntityName(chatEntity);
+    }
+    if (!senderName && base.senderId !== undefined) {
+      senderName = this.userNameCache.get(base.senderId);
+    }
+    if (!senderName && chatKind === 'user' && !base.out) {
+      senderName = this.userNameCache.get(base.chatId);
+    }
+    if (senderName && base.senderId !== undefined) {
+      this.rememberUserName(base.senderId, senderName);
+    }
+    this.rememberMsgChat(base.id, { id: base.chatId, kind: chatKind });
+    if (chatKind === base.chatKind && senderName === base.senderName) return base;
+    return {
+      ...base,
+      chatKind,
+      ...(senderName ? { senderName } : {}),
+    };
   }
 
   /** 结合 chatKindCache 与实体属性修正 PeerChannel（区分超级群与广播频道）。 */
@@ -257,6 +333,9 @@ export class MtprotoClient implements MtprotoPort {
     }
     this.dialogsCache = undefined;
     this.gifCache.clear();
+    this.userNameCache.clear();
+    this.msgChatMap.clear();
+    this.chatKindCache.clear();
     this.selfId = 0;
     this.selfUsername = undefined;
     this.everOnline = false;
@@ -386,9 +465,13 @@ export class MtprotoClient implements MtprotoPort {
     const client = this.ensureClient();
     const user = await this.guard(() => client.getMe());
     const info = toAccount(user);
-    // 记住自己是谁：群里判断 @ 用
+    // 记住自己是谁：群里判断 @ 及展示名称用
     if (info.id > 0) this.selfId = info.id;
     if (info.username) this.selfUsername = info.username;
+    this.rememberUserName(
+      info.id,
+      [info.firstName, info.lastName].filter(Boolean).join(' ').trim() || info.username,
+    );
     return info;
   }
 
@@ -480,9 +563,14 @@ export class MtprotoClient implements MtprotoPort {
       if (update?.className === 'UpdateEditMessage' || update?.className === 'UpdateEditChannelMessage') {
         try {
           const rawMsg = update.message;
-          const edited = toMsg(rawMsg);
-          const resolvedKind = this.resolveChatKind(rawMsg, edited.chatId, edited.chatKind);
-          const finalMsg: Msg = { ...edited, chatKind: resolvedKind, edited: true };
+          const edited = this.enrichMsg(rawMsg, toMsg(rawMsg, this.userNameCache));
+          const finalMsg: Msg = {
+            ...edited,
+            edited: true,
+            ...(edited.chatKind !== 'user' && this.selfId > 0
+              ? { mentionsMe: mentionsUser(rawMsg, this.selfId, this.selfUsername) }
+              : {}),
+          };
           this.handlers?.onEditMessage?.(finalMsg);
         } catch (error) {
           this.log.debug('编辑消息解析失败（忽略）', { reason: error instanceof Error ? error.message : String(error) });
@@ -498,10 +586,25 @@ export class MtprotoClient implements MtprotoPort {
           if (!ids.length) return;
           const peer = update.peer
             ?? (update.channelId ? { className: 'PeerChannel', channelId: update.channelId } : undefined);
-          const { id, kind } = peerIdOf({ peerId: peer });
-          if (!id) return;
-          const resolvedKind = this.resolveChatKind(undefined, id, kind);
-          this.handlers?.onDelete?.({ id, kind: resolvedKind }, ids);
+          if (peer) {
+            const { id, kind } = peerIdOf({ peerId: peer });
+            if (!id) return;
+            const resolvedKind = this.resolveChatKind(undefined, id, kind);
+            this.handlers?.onDelete?.({ id, kind: resolvedKind }, ids);
+            return;
+          }
+          // 私聊与基础群的 UpdateDeleteMessages 在 MTProto 协议中不带 peer：通过近期消息索引反查所属会话
+          const byChat = new Map<number, { chat: ChatRef; ids: number[] }>();
+          for (const msgId of ids) {
+            const chat = this.msgChatMap.get(msgId);
+            if (!chat) continue;
+            const bucket = byChat.get(chat.id);
+            if (bucket) bucket.ids.push(msgId);
+            else byChat.set(chat.id, { chat, ids: [msgId] });
+          }
+          for (const entry of byChat.values()) {
+            this.handlers?.onDelete?.(entry.chat, entry.ids);
+          }
         } catch (error) {
           this.log.debug('删除更新解析失败（忽略）', { reason: error instanceof Error ? error.message : String(error) });
         }
@@ -557,6 +660,10 @@ export class MtprotoClient implements MtprotoPort {
       this.log.debug('反应更新解析不出来（忽略）', { className: String(update?.className ?? '') });
       return;
     }
+    if (!parsed.userName && parsed.userId) {
+      const cached = this.userNameCache.get(parsed.userId);
+      if (cached) parsed.userName = cached;
+    }
     handler(parsed);
   }
   private handleIncoming(event: any): void {
@@ -564,12 +671,17 @@ export class MtprotoClient implements MtprotoPort {
     if (!raw) return;
     let msg: Msg;
     try {
-      const parsed = toMsg(raw);
-      const chatKind = this.resolveChatKind(raw, parsed.chatId, parsed.chatKind, event?.chat);
-      msg = chatKind === parsed.chatKind ? parsed : { ...parsed, chatKind };
+      const parsed = toMsg(raw, this.userNameCache);
+      msg = this.enrichMsg(raw, parsed, event?.sender, event?.chat);
     } catch (error) {
       this.log.warn('消息解析失败', { reason: error instanceof Error ? error.message : String(error) });
       return;
+    }
+    // 没命中缓存时异步预热发送者名字，不阻塞当前消息顺序，后续消息和表情反应就能带出人名
+    if (!msg.senderName && msg.senderId && typeof event?.getSender === 'function') {
+      void Promise.resolve(event.getSender())
+        .then((sender: any) => this.rememberEntityName(sender))
+        .catch(() => undefined);
     }
 
     // 群里是否 @ 了本账号：用来决定要不要唤醒模型
@@ -623,10 +735,12 @@ export class MtprotoClient implements MtprotoPort {
           }),
         ),
       )) as any;
+      for (const user of result?.users ?? []) this.rememberEntityName(user);
+      for (const ch of result?.chats ?? []) this.rememberEntityName(ch);
       const out: Msg[] = [];
       for (const raw of result?.messages ?? []) {
         try {
-          out.push(toMsg(raw));
+          out.push(this.enrichMsg(raw, toMsg(raw, this.userNameCache)));
         } catch {
           // 服务消息跳过
         }
@@ -643,7 +757,7 @@ export class MtprotoClient implements MtprotoPort {
     const list: Msg[] = [];
     for (const raw of (messages ?? []) as any[]) {
       try {
-        list.push(toMsg(raw));
+        list.push(this.enrichMsg(raw, toMsg(raw, this.userNameCache)));
       } catch {
         // 单条解析失败不影响整批
       }
@@ -653,81 +767,114 @@ export class MtprotoClient implements MtprotoPort {
 
   // ── 写 ────────────────────────────────────────────────
 
+  /** 把解析出来的 MentionSpan 转为 MTProto 原生 InputMessageEntityMentionName；解析失败则降级纯文本名字。 */
+  private async resolveMentionEntities(client: any, mentions: readonly MentionSpan[]): Promise<any[]> {
+    if (!mentions.length) return [];
+    const entities: any[] = [];
+    for (const span of mentions) {
+      try {
+        const inputPeer = await this.guard(() => client.getInputEntity(span.userId));
+        const inputUser = toInputUser(inputPeer);
+        if (!inputUser) continue;
+        entities.push(new Api.InputMessageEntityMentionName({
+          offset: span.offset,
+          length: span.length,
+          userId: inputUser,
+        }));
+      } catch (error) {
+        this.log.debug('解析 @提及 用户实体失败，降级为纯文本显示名', {
+          userId: span.userId,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return entities;
+  }
+
   async sendText(chat: ChatRef, text: string, opts: SendTextOptions = {}): Promise<SentRef> {
     const client = this.ensureClient();
-    const body = text.trim();
-    if (!body) throw new Error('消息正文为空');
+    const chunks = prepareTelegramChunks(text);
+    if (!chunks.length) throw new Error('消息正文为空');
 
-    await this.limiter.acquire(chat.id);
     const peer = await this.guard(() => client.getInputEntity(chat.id));
-    const randomId = randomLong();
-    const randomKey = randomId.toString();
-    // 关键：注册必须在 invoke 之前（PLAN §13.4）
-    this.tracker.registerSend(randomId, chat.id);
+    const sentIds: number[] = [];
+    let lastRandomId = 0n;
 
-    let arrivedId = 0;
-    let resolveWaiter: ((id: number) => void) = () => {};
-    const idPromise = new Promise<number>((resolve) => {
-      resolveWaiter = resolve;
-      this.idWaiters.set(randomKey, (id: number) => {
-        arrivedId = id;
-        resolve(id);
+    for (let i = 0; i < chunks.length; i += 1) {
+      const chunk = chunks[i]!;
+      await this.limiter.acquire(chat.id);
+      const randomId = randomLong();
+      lastRandomId = randomId;
+      const randomKey = randomId.toString();
+      // 关键：注册必须在 invoke 之前（PLAN §13.4）
+      this.tracker.registerSend(randomId, chat.id);
+
+      let arrivedId = 0;
+      let resolveWaiter: ((id: number) => void) = () => {};
+      const idPromise = new Promise<number>((resolve) => {
+        resolveWaiter = resolve;
+        this.idWaiters.set(randomKey, (id: number) => {
+          arrivedId = id;
+          resolve(id);
+        });
       });
-    });
 
-    // MTProto 规范：发到论坛话题但不引用具体消息时，replyToMsgId 必须等于 topicId（不能传 0）
-    const replyTo = opts.replyToId || opts.topicId
-      ? new Api.InputReplyToMessage({
-          replyToMsgId: opts.replyToId ?? opts.topicId ?? 0,
-          ...(opts.topicId ? { topMsgId: opts.topicId } : {}),
-        })
-      : undefined;
+      // 首段带 reply_to + topic，后续分段保留 topic 确保都在同一话题里
+      const replyTo = buildReplyTo(i === 0 ? opts.replyToId : undefined, opts.topicId);
+      const entities = await this.resolveMentionEntities(client, chunk.mentions);
 
-    let result: any;
-    try {
-      result = await this.guard(() =>
-        client.invoke(
-          new Api.messages.SendMessage({
-            peer,
-            message: body,
-            randomId,
-            noWebpage: opts.linkPreview === false,
-            silent: !!opts.silent,
-            ...(replyTo ? { replyTo } : {}),
-          }),
-        ),
-      );
-    } catch (error) {
-      this.idWaiters.delete(randomKey);
-      resolveWaiter(0);
-      this.tracker.cancelSend(randomId);
-      throw error;
+      let result: any;
+      try {
+        result = await this.guard(() =>
+          client.invoke(
+            new Api.messages.SendMessage({
+              peer,
+              message: chunk.text,
+              randomId,
+              noWebpage: opts.linkPreview === false,
+              silent: !!opts.silent,
+              ...(replyTo ? { replyTo } : {}),
+              ...(entities.length ? { entities } : {}),
+            }),
+          ),
+        );
+      } catch (error) {
+        this.idWaiters.delete(randomKey);
+        resolveWaiter(0);
+        this.tracker.cancelSend(randomId);
+        throw error;
+      }
+
+      const fromResult = extractMessageId(result);
+      if (fromResult > 0) {
+        this.idWaiters.delete(randomKey);
+        resolveWaiter(fromResult);
+        this.tracker.onMessageId(randomId, fromResult);
+      }
+
+      let messageId = fromResult || arrivedId;
+      if (messageId <= 0) {
+        // 超时计时从 invoke 返回后才起算，避免 FloodWait 期间提前过期
+        const timer = setTimeout(() => {
+          if (this.idWaiters.delete(randomKey)) resolveWaiter(0);
+        }, 1500);
+        timer.unref?.();
+        messageId = await idPromise;
+        clearTimeout(timer);
+      }
+      if (messageId <= 0) {
+        this.log.warn('发送成功但没拿到 message id', { chatId: chat.id, chunk: i + 1, total: chunks.length });
+      } else {
+        sentIds.push(messageId);
+        this.rememberMsgChat(messageId, chat);
+      }
     }
 
-    const fromResult = extractMessageId(result);
-    if (fromResult > 0) {
-      this.idWaiters.delete(randomKey);
-      resolveWaiter(fromResult);
-      this.tracker.onMessageId(randomId, fromResult);
-    }
-
-    let messageId = fromResult || arrivedId;
-    if (messageId <= 0) {
-      // 超时计时从 invoke 返回后才起算，避免 FloodWait 期间提前过期
-      const timer = setTimeout(() => {
-        if (this.idWaiters.delete(randomKey)) resolveWaiter(0);
-      }, 1500);
-      timer.unref?.();
-      messageId = await idPromise;
-      clearTimeout(timer);
-    }
-    if (messageId <= 0) {
-      this.log.warn('发送成功但没拿到 message id', { chatId: chat.id });
-    }
     return {
       chatId: chat.id,
-      messageId,
-      randomId,
+      messageId: sentIds[sentIds.length - 1] ?? 0,
+      ...(sentIds.length > 1 ? { messageIds: sentIds } : {}),
+      randomId: lastRandomId,
       date: Math.floor(nowMs() / 1000),
     };
   }
@@ -745,6 +892,7 @@ export class MtprotoClient implements MtprotoPort {
       const mapped = mapEntity(entity);
       if (!mapped) continue;
       this.rememberChatKind(mapped.id, mapped.kind);
+      if (mapped.kind === 'user') this.rememberUserName(mapped.id, mapped.title);
       const last = dialog.message;
       out.push({
         chat: { id: mapped.id, kind: mapped.kind, title: mapped.title },
@@ -782,7 +930,7 @@ export class MtprotoClient implements MtprotoPort {
     const list = (await this.guard(() => client.getMessages(entity, { ids: [messageId] }))) as any[];
     const raw = list?.[0];
     if (!raw) return null;
-    return toMsg(raw);
+    return this.enrichMsg(raw, toMsg(raw, this.userNameCache));
   }
 
   async chatInfo(chat: ChatRef): Promise<ChatInfo> {
@@ -841,10 +989,12 @@ export class MtprotoClient implements MtprotoPort {
         }),
       ),
     )) as any;
+    for (const user of result?.users ?? []) this.rememberEntityName(user);
+    for (const ch of result?.chats ?? []) this.rememberEntityName(ch);
     const out: Msg[] = [];
     for (const raw of result?.messages ?? []) {
       try {
-        out.push(toMsg(raw));
+        out.push(this.enrichMsg(raw, toMsg(raw, this.userNameCache)));
       } catch {
         // 服务消息等跳过
       }
@@ -892,7 +1042,10 @@ export class MtprotoClient implements MtprotoPort {
       const res = (await this.guard(() => client.invoke(new Api.contacts.Search({ q: raw, limit: 20 })))) as any;
       for (const user of res?.users ?? []) {
         const mapped = mapEntity(user);
-        if (mapped) this.rememberChatKind(mapped.id, mapped.kind);
+        if (mapped) {
+          this.rememberChatKind(mapped.id, mapped.kind);
+          this.rememberUserName(mapped.id, mapped.title);
+        }
         push(mapped);
       }
       for (const chat of res?.chats ?? []) {
@@ -918,7 +1071,10 @@ export class MtprotoClient implements MtprotoPort {
       const res = (await this.guard(() => client.invoke(new Api.contacts.ResolveUsername({ username })))) as any;
       const entity = res?.chats?.[0] ?? res?.users?.[0];
       const mapped = entity ? mapEntity(entity) : null;
-      if (mapped) this.rememberChatKind(mapped.id, mapped.kind);
+      if (mapped) {
+        this.rememberChatKind(mapped.id, mapped.kind);
+        if (mapped.kind === 'user') this.rememberUserName(mapped.id, mapped.title);
+      }
       return mapped;
     } catch (error) {
       this.log.debug('ResolveUsername 失败', { username, reason: String(error) });
@@ -988,7 +1144,10 @@ export class MtprotoClient implements MtprotoPort {
     const out: MemberInfo[] = [];
     for (const user of users ?? []) {
       const mapped = toMember(user);
-      if (mapped) out.push(mapped);
+      if (mapped) {
+        this.rememberUserName(mapped.id, mapped.name);
+        out.push(mapped);
+      }
     }
     return out;
   }
@@ -1042,6 +1201,7 @@ export class MtprotoClient implements MtprotoPort {
       if ((cls === 'UpdateNewMessage' || cls === 'UpdateNewChannelMessage') && message?.id) {
         const msgId = Number(message.id);
         this.tracker.recordSentId(to.id, msgId);
+        this.rememberMsgChat(msgId, to);
         out.push({
           chatId: to.id,
           messageId: msgId,
@@ -1082,13 +1242,14 @@ export class MtprotoClient implements MtprotoPort {
     await this.guard(() => client.invoke(new Api.account.UpdateStatus({ offline: !online })));
   }
 
-  /** 在会话里显示「正在输入」。失败不致命（很多客户端本来就不显示）。 */
-  async sendTyping(chat: ChatRef): Promise<void> {
+  /** 在会话里上报当前动作（正在输入 / 正在录音 / 正在发送图片、视频、文件、贴纸）。失败不致命。 */
+  async sendTyping(chat: ChatRef, action: ChatActionKind = 'typing', topicId?: number): Promise<void> {
     const client = this.ensureClient();
     const peer = await this.guard(() => client.getInputEntity(chat.id));
     await this.guard(() => client.invoke(new Api.messages.SetTyping({
       peer,
-      action: new Api.SendMessageTypingAction(),
+      action: buildChatAction(action),
+      ...(topicId && topicId > 0 ? { topMsgId: topicId } : {}),
     })));
   }
   async markRead(chat: ChatRef, upToId: number): Promise<void> {
@@ -1205,6 +1366,27 @@ export class MtprotoClient implements MtprotoPort {
     return { bytes, mime: mime!, name: basename(result.path) };
   }
 
+  /**
+   * 取语音/音频字节（仅在当前模型支持音频输入时调用，让多模态模型直接听懂语音条）。
+   * 不是音频 / 超上限 / 下载失败都返回 null——调用方照常投递文本。
+   */
+  async fetchAudio(
+    chat: ChatRef,
+    messageId: number,
+    maxBytes: number,
+  ): Promise<{ bytes: Uint8Array; mime: string; name: string } | null> {
+    const destDir = this.opts.mediaDir ?? join(temporaryDir(), 'telegram');
+    const result = await this.download(chat, messageId, destDir);
+    if (result.bytes > maxBytes) {
+      this.log.debug('音频超过上限，不附带', { bytes: result.bytes, maxBytes });
+      return null;
+    }
+    const mime = inferAudioMime(result.mime, result.path);
+    if (!mime) return null;
+    const bytes = new Uint8Array(readFileSync(result.path));
+    return { bytes, mime, name: basename(result.path) };
+  }
+
   /** 取缩略图（视频首帧 / 文件预览）。`downloadMedia(..., {thumb})` 只拉小图，不碰原始文件。 */
   async fetchThumbnail(
     chat: ChatRef,
@@ -1228,7 +1410,12 @@ export class MtprotoClient implements MtprotoPort {
   }
 
   /** 一次发多张图（相册）。Telegram 上限 10 个。 */
-  async sendAlbum(chat: ChatRef, filePaths: string[], caption?: string): Promise<SentRef[]> {
+  async sendAlbum(
+    chat: ChatRef,
+    filePaths: string[],
+    caption?: string,
+    opts: { replyToId?: number; topicId?: number } = {},
+  ): Promise<SentRef[]> {
     const client = this.ensureClient();
     const paths = filePaths.map((p) => p.trim()).filter(Boolean);
     if (paths.length < 2) throw new Error('相册至少要有两个文件（单张请用 send_media）');
@@ -1239,10 +1426,12 @@ export class MtprotoClient implements MtprotoPort {
 
     await this.limiter.acquire(chat.id);
     const peer = await this.guard(() => client.getInputEntity(chat.id));
+    const replyTo = buildReplyTo(opts.replyToId, opts.topicId);
     const result = (await this.guard(() =>
       client.sendFile(peer, {
         file: paths,
         ...(caption ? { caption } : {}),
+        ...(replyTo ? { replyTo } : {}),
         supportsStreaming: true,
       }),
     )) as any;
@@ -1253,6 +1442,7 @@ export class MtprotoClient implements MtprotoPort {
       const id = Number(item?.id ?? 0);
       if (id > 0) {
         this.tracker.recordSentId(chat.id, id);
+        this.rememberMsgChat(id, chat);
         out.push({ chatId: chat.id, messageId: id, randomId: 0n, date: Math.floor(nowMs() / 1000) });
       }
     }
@@ -1283,6 +1473,7 @@ export class MtprotoClient implements MtprotoPort {
     const randomId = randomLong();
     this.tracker.registerSend(randomId, chat.id);
 
+    const replyTo = buildReplyTo(opts.replyToId, opts.topicId);
     let result: any;
     try {
       result = await this.guard(() =>
@@ -1291,7 +1482,7 @@ export class MtprotoClient implements MtprotoPort {
           ...(opts.caption ? { caption: opts.caption } : {}),
           ...(opts.asVoice ? { voiceNote: true } : {}),
           ...(opts.forceDocument ? { forceDocument: true } : {}),
-          ...(opts.replyToId ? { replyTo: opts.replyToId } : {}),
+          ...(replyTo ? { replyTo } : {}),
           supportsStreaming: true,
         }),
       );
@@ -1302,7 +1493,10 @@ export class MtprotoClient implements MtprotoPort {
     const messageId = Number((result as any)?.id ?? 0);
     // 高层 sendFile 内部自己生成 random_id，我们拿不到；但 RPC 返回值带 message id，
     // 用它认领 sentIds 同样能立刻结束隔离队列里的等待（PLAN §13.4 第 1 层）。
-    if (messageId > 0) this.tracker.onMessageId(randomId, messageId);
+    if (messageId > 0) {
+      this.tracker.onMessageId(randomId, messageId);
+      this.rememberMsgChat(messageId, chat);
+    }
     return { chatId: chat.id, messageId, randomId, date: Math.floor(nowMs() / 1000) };
   }
 
@@ -1362,12 +1556,13 @@ export class MtprotoClient implements MtprotoPort {
     };
   }
 
-  async sendSticker(chat: ChatRef, sticker: StickerInfo, replyToId?: number): Promise<SentRef> {
+  async sendSticker(chat: ChatRef, sticker: StickerInfo, replyToId?: number, topicId?: number): Promise<SentRef> {
     const client = this.ensureClient();
     await this.limiter.acquire(chat.id);
     const peer = await this.guard(() => client.getInputEntity(chat.id));
     const randomId = randomLong();
     this.tracker.registerSend(randomId, chat.id);
+    const replyTo = buildReplyTo(replyToId, topicId);
 
     let result: any;
     try {
@@ -1378,7 +1573,7 @@ export class MtprotoClient implements MtprotoPort {
             media: new Api.InputMediaDocument({ id: inputDocumentOf(sticker) }),
             message: '',
             randomId,
-            ...(replyToId ? { replyTo: new Api.InputReplyToMessage({ replyToMsgId: replyToId }) } : {}),
+            ...(replyTo ? { replyTo } : {}),
           }),
         ),
       );
@@ -1387,7 +1582,10 @@ export class MtprotoClient implements MtprotoPort {
       throw error;
     }
     const messageId = extractMessageId(result);
-    if (messageId > 0) this.tracker.onMessageId(randomId, messageId);
+    if (messageId > 0) {
+      this.tracker.onMessageId(randomId, messageId);
+      this.rememberMsgChat(messageId, chat);
+    }
     return { chatId: chat.id, messageId, randomId, date: Math.floor(nowMs() / 1000) };
   }
 
@@ -1401,7 +1599,7 @@ export class MtprotoClient implements MtprotoPort {
   async sendLocalSticker(
     chat: ChatRef,
     filePath: string,
-    opts: { emoji?: string; replyToId?: number } = {},
+    opts: { emoji?: string; replyToId?: number; topicId?: number } = {},
   ): Promise<SentRef> {
     const client = this.ensureClient();
     if (!existsSync(filePath)) throw new Error(`文件不存在：${filePath}`);
@@ -1432,6 +1630,7 @@ export class MtprotoClient implements MtprotoPort {
       }));
     }
 
+    const replyTo = buildReplyTo(opts.replyToId, opts.topicId);
     let result: any;
     try {
       result = await this.guard(() =>
@@ -1441,7 +1640,7 @@ export class MtprotoClient implements MtprotoPort {
           mimeType: ext === '.webm' ? 'video/webm' : ext === '.tgs' ? 'application/x-tgsticker' : ext === '.webp' ? 'image/webp' : 'image/png',
           attributes,
           supportsStreaming: true,
-          ...(opts.replyToId ? { replyTo: opts.replyToId } : {}),
+          ...(replyTo ? { replyTo } : {}),
         }),
       );
     } catch (error) {
@@ -1449,7 +1648,10 @@ export class MtprotoClient implements MtprotoPort {
       throw error;
     }
     const messageId = Number((result as any)?.id ?? 0);
-    if (messageId > 0) this.tracker.onMessageId(randomId, messageId);
+    if (messageId > 0) {
+      this.tracker.onMessageId(randomId, messageId);
+      this.rememberMsgChat(messageId, chat);
+    }
     return { chatId: chat.id, messageId, randomId, date: Math.floor(nowMs() / 1000) };
   }
 
@@ -1556,7 +1758,12 @@ export class MtprotoClient implements MtprotoPort {
     });
   }
 
-  async sendGif(chat: ChatRef, query: string, index = 0): Promise<SentRef & { title?: string }> {
+  async sendGif(
+    chat: ChatRef,
+    query: string,
+    index = 0,
+    opts: { replyToId?: number; topicId?: number } = {},
+  ): Promise<SentRef & { title?: string }> {
     const client = this.ensureClient();
     const results = await this.inlineGifResults(query);
     if (!results.length) throw new Error(`「${query}」没有搜到 GIF`);
@@ -1568,6 +1775,7 @@ export class MtprotoClient implements MtprotoPort {
     const peer = await this.guard(() => client.getInputEntity(chat.id));
     const randomId = randomLong();
     this.tracker.registerSend(randomId, chat.id);
+    const replyTo = buildReplyTo(opts.replyToId, opts.topicId);
 
     let result: any;
     try {
@@ -1584,6 +1792,7 @@ export class MtprotoClient implements MtprotoPort {
             }),
             message: '',
             randomId,
+            ...(replyTo ? { replyTo } : {}),
           }),
         ),
       );
@@ -1592,7 +1801,10 @@ export class MtprotoClient implements MtprotoPort {
       throw error;
     }
     const messageId = extractMessageId(result);
-    if (messageId > 0) this.tracker.onMessageId(randomId, messageId);
+    if (messageId > 0) {
+      this.tracker.onMessageId(randomId, messageId);
+      this.rememberMsgChat(messageId, chat);
+    }
     const title = String(picked.title ?? '').trim();
     return {
       chatId: chat.id,
@@ -1624,7 +1836,13 @@ export class MtprotoClient implements MtprotoPort {
     const out: UserInfo[] = [];
     for (const user of result?.users ?? []) {
       const mapped = toUserInfo(user);
-      if (mapped) out.push(mapped);
+      if (mapped) {
+        this.rememberUserName(
+          mapped.id,
+          [mapped.firstName, mapped.lastName].filter(Boolean).join(' ').trim() || mapped.username,
+        );
+        out.push(mapped);
+      }
     }
     return out;
   }
@@ -1634,6 +1852,10 @@ export class MtprotoClient implements MtprotoPort {
     const entity = (await this.guard(() => client.getEntity(user.id))) as any;
     const base = toUserInfo(entity);
     if (!base) throw new Error(`拿不到用户 ${user.id} 的资料`);
+    this.rememberUserName(
+      base.id,
+      [base.firstName, base.lastName].filter(Boolean).join(' ').trim() || base.username,
+    );
 
     // 详情能拿就拿，拿不到不影响基础信息
     try {
@@ -1754,6 +1976,7 @@ export class MtprotoClient implements MtprotoPort {
       const name = [user.firstName, user.lastName].filter(Boolean).join(' ').trim()
         || (user.username ? String(user.username) : String(id));
       names.set(id, name);
+      this.rememberUserName(id, name);
     }
 
     const out: ReactionEntry[] = [];
@@ -2238,20 +2461,106 @@ export function mentionsUser(raw: any, selfId: number, selfUsername?: string): b
   return false;
 }
 
-export function toMsg(raw: any): Msg {
+/** 构造 MTProto InputReplyToMessage（发到话题但不引用具体消息时 replyToMsgId 等于 topicId）。 */
+function buildReplyTo(replyToId?: number, topicId?: number): any | undefined {
+  const replyId = replyToId && Number.isFinite(replyToId) && replyToId > 0 ? Math.floor(replyToId) : undefined;
+  const topId = topicId && Number.isFinite(topicId) && topicId > 0 ? Math.floor(topicId) : undefined;
+  if (!replyId && !topId) return undefined;
+  return new Api.InputReplyToMessage({
+    replyToMsgId: replyId ?? topId!,
+    ...(topId ? { topMsgId: topId } : {}),
+  });
+}
+
+/** 根据发送类型构造对应的 Telegram 输入状态动作。 */
+function buildChatAction(action: ChatActionKind = 'typing'): any {
+  switch (action) {
+    case 'record_voice':
+      return new Api.SendMessageRecordAudioAction();
+    case 'upload_photo':
+      return new Api.SendMessageUploadPhotoAction({ progress: 0 });
+    case 'upload_video':
+      return new Api.SendMessageUploadVideoAction({ progress: 0 });
+    case 'upload_document':
+      return new Api.SendMessageUploadDocumentAction({ progress: 0 });
+    case 'choose_sticker':
+      return new Api.SendMessageChooseStickerAction();
+    case 'typing':
+    default:
+      return new Api.SendMessageTypingAction();
+  }
+}
+
+/** 把 getInputEntity 返回的 InputPeerUser 转为 InputMessageEntityMentionName 要求的 InputUser。 */
+function toInputUser(inputPeer: any): any | null {
+  if (!inputPeer || typeof inputPeer !== 'object') return null;
+  try {
+    const converted = utilsApi?.getInputUser?.(inputPeer);
+    if (converted) return converted;
+  } catch {
+    // 走下方字段兜底
+  }
+  if (inputPeer.className === 'InputUser' || inputPeer.className === 'InputUserSelf') return inputPeer;
+  if (inputPeer.className === 'InputPeerSelf') return new Api.InputUserSelf();
+  if (inputPeer.className === 'InputPeerUser' && inputPeer.userId !== undefined) {
+    return new Api.InputUser({ userId: inputPeer.userId, accessHash: inputPeer.accessHash ?? 0n });
+  }
+  return null;
+}
+
+/** 从 User / Chat / Channel 实体提取可读显示名。 */
+function entityDisplayName(entity: any): string | undefined {
+  if (!entity || typeof entity !== 'object') return undefined;
+  const full = [entity.firstName, entity.lastName].filter(Boolean).join(' ').trim();
+  if (full) return full;
+  if (typeof entity.title === 'string' && entity.title.trim()) return entity.title.trim();
+  if (typeof entity.username === 'string' && entity.username.trim()) return entity.username.trim();
+  return undefined;
+}
+
+const AUDIO_EXT_MIME: Record<string, string> = {
+  '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg',
+  '.opus': 'audio/ogg',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.wav': 'audio/wav',
+  '.flac': 'audio/flac',
+  '.aac': 'audio/aac',
+  '.weba': 'audio/webm',
+};
+
+/** 判断并补全音频 MIME（Telegram 语音条默认 audio/ogg）。 */
+function inferAudioMime(mime?: string, filePath?: string): string | null {
+  const clean = (mime ?? '').trim().toLowerCase().split(';')[0] ?? '';
+  if (clean.startsWith('audio/')) {
+    return clean === 'audio/opus' ? 'audio/ogg' : clean;
+  }
+  if (filePath) {
+    const byExt = AUDIO_EXT_MIME[extname(filePath).toLowerCase()];
+    if (byExt) return byExt;
+  }
+  return null;
+}
+
+export function toMsg(raw: any, names?: ReadonlyMap<number, string>): Msg {
   const { id, kind } = peerIdOf(raw);
   const messageId = Number(raw?.id ?? 0);
   if (!Number.isFinite(messageId) || messageId <= 0) throw new Error('消息缺少 id');
   const replyTo = raw?.replyTo;
   const topicId = replyTo?.forumTopicId ?? replyTo?.replyToTopId;
   const media = mediaOf(raw);
+  const senderId = raw?.senderId !== undefined ? Number(raw.senderId) : undefined;
+  const senderName = entityDisplayName(raw?.sender ?? raw?._sender)
+    ?? (senderId !== undefined ? names?.get(senderId) : undefined);
   return {
     chatId: id,
     chatKind: kind,
     id: messageId,
     date: Number(raw?.date ?? 0),
     text: String(raw?.message ?? ''),
-    ...(raw?.senderId !== undefined ? { senderId: Number(raw.senderId) } : {}),
+    ...(senderId !== undefined ? { senderId } : {}),
+    ...(senderName ? { senderName } : {}),
     out: raw?.out === true,
     ...(replyTo?.replyToMsgId ? { replyToId: Number(replyTo.replyToMsgId) } : {}),
     ...(topicId ? { topicId: Number(topicId) } : {}),

@@ -10,7 +10,7 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Logger, StoragePart, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import type { Language } from 'cortico/core/language.ts';
@@ -42,7 +42,8 @@ import { composeMergedMeta, composeMergedText, shouldBuffer, shouldFlush } from 
 import type { MergePolicy } from './inbound/merge.ts';
 import { normalizeStickerShortName, pickSticker } from './mtproto/client.ts';
 import { isBlobHandle, resolveLocalFile, storeBlob } from './media/source.ts';
-import type { AuthStatus, ChatRef, ConnectionState, Msg, ReactionUpdate } from './mtproto/port.ts';
+import { ffmpegAvailable } from './media/voice.ts';
+import type { AuthStatus, ChatActionKind, ChatRef, ConnectionState, Msg, ReactionUpdate, SentRef } from './mtproto/port.ts';
 import { InstanceLock, SessionStore, StateStore } from './mtproto/session-store.ts';
 import {
   KIND_HINT,
@@ -268,13 +269,13 @@ export class TelegramWorld implements World {
     this.presenceTimer.unref?.();
   }
 
-  /** 发送前显示「正在输入」；开关关着或调用失败都不影响发送。 */
-  private async showTyping(chat: ChatRef): Promise<void> {
+  /** 发送前上报状态（正在输入 / 正在录音 / 正在发送图片等）；开关关着或调用失败都不影响发送。 */
+  private async showTyping(chat: ChatRef, action: ChatActionKind = 'typing', topicId?: number): Promise<void> {
     if (!this.cfg.typingIndicator) return;
     try {
-      await this.client?.sendTyping(chat);
+      await this.client?.sendTyping(chat, action, topicId);
     } catch (error) {
-      this.log.debug('发送正在输入失败（忽略）', { reason: errText(error) });
+      this.log.debug('发送输入状态失败（忽略）', { action, reason: errText(error) });
     }
   }
 
@@ -451,11 +452,32 @@ export class TelegramWorld implements World {
       return;
     }
 
-    const gate = this.gate(msg);
+    let gate = this.gate(msg);
+    // 重启前很久发出、已超出持久化窗口的旧消息被回复时，若群触发关心回复则回查一次原消息是否 out=true
+    if (
+      !gate.ok
+      && gate.archiveOnly
+      && msg.replyToId
+      && (this.cfg.groupTrigger ?? DEFAULT_GROUP_TRIGGER) === 'mention_or_reply'
+      && !this.isOwnMessageId(msg.chatId, msg.replyToId)
+    ) {
+      const quoted = await this.fetchQuotedMessage(msg);
+      if (quoted?.out) {
+        this.rememberOwnId(msg.chatId, msg.replyToId);
+        gate = this.gate(msg);
+      }
+    }
     if (!gate.ok) {
-      // 白名单群未命中触发条件的消息也要推进游标，避免 10 分钟后补课反复捞取
+      // 白名单群未命中触发条件的消息：静默归档（不下载媒体、不唤醒模型）并推进游标，
+      // 既保留群聊上下文，又避免 10 分钟后补课反复捞取
       this.bumpCursorIfWatched(msg);
-      this.log.debug('消息未通过授权', { chatId: msg.chatId, reason: gate.reason });
+      if (gate.archiveOnly) {
+        await this.push(
+          mkEvent('telegram.message', msg, this.render(msg), this.renderMeta(msg, opts)),
+          { deliver: false },
+        );
+      }
+      this.log.debug('消息未通过唤醒条件', { chatId: msg.chatId, archiveOnly: gate.archiveOnly, reason: gate.reason });
       return;
     }
     const blobs = await this.mediaBlobs(msg);
@@ -793,14 +815,25 @@ export class TelegramWorld implements World {
     return { items, remaining: Math.max(0, viewable.length - inspected), skipped };
   }
 
+  /** 当前活跃模型是否原生支持音频输入（实时探测，不加硬开关，切换模型立即生效）。 */
+  private modelAcceptsAudio(): boolean {
+    const facts = this.host?.modelFacts;
+    if (!facts) return false;
+    return facts.accepts('audio/ogg') || facts.accepts('audio/mpeg') || facts.accepts('audio/wav');
+  }
+
   /**
-   * 把图片直接挂到事件上——模型一进上下文就能"看见"，不用先调 download_media。
+   * 把图片 / 音频 / 缩略图直接挂到事件上——模型一进上下文就能"看见"或"听见"，不必先调 download_media。
    *
-   * 照片取原图（≤ maxMediaBytes）；动态 GIF / 视频贴纸 / 视频 / 文档只取**缩略图**（不下整段）。
+   * 规则：
+   *  - 语音 / 音频：按当前活跃模型 `modelFacts.accepts(mime)` 自动决定——支持音频的多模态模型直接附带，
+   *    不支持的模型直接跳过下载（零额外配置开关、零浪费流量）；
+   *  - 照片 / 静态贴纸 / 静态 GIF：受 `autoImages` 控制，取原图（≤ maxMediaBytes）；
+   *  - 动态 GIF / 视频贴纸 / 视频 / 文档：受 `autoThumbnails` 控制，只取缩略图（不下整段）。
    * 自己发的不取（那些事件是 deliver:false，浪费流量）。任何一步失败都返回空数组。
    */
   private async mediaBlobs(msg: Msg): Promise<Array<{ bytes: Uint8Array; mime: string; name: string; fallbackText: string }>> {
-    if (!this.cfg.autoImages || !this.client || !this.host) return [];
+    if (!this.client || !this.host) return [];
     const kind = msg.media?.kind;
     if (!kind) return [];
     const chat = { id: msg.chatId, kind: msg.chatKind };
@@ -812,7 +845,32 @@ export class TelegramWorld implements World {
       && (mime.startsWith('video/') || mime.includes('tgsticker'));
 
     try {
+      // 语音条 / 音频：按当前模型实时能力自适应附带（支持音频的模型直听，不支持的直接跳过下载）
+      if (kind === 'voice' || kind === 'audio') {
+        const probeMime = mime.startsWith('audio/')
+          ? (mime === 'audio/opus' ? 'audio/ogg' : mime.split(';')[0]!)
+          : (kind === 'voice' ? 'audio/ogg' : 'audio/mpeg');
+        if (!this.host.modelFacts.accepts(probeMime)) return [];
+        if (size > 0 && size > this.cfg.maxMediaBytes) {
+          this.log.debug('入站音频体积超过上限，跳过下载', { messageId: msg.id, size, maxBytes: this.cfg.maxMediaBytes });
+          return [];
+        }
+        const audio = await this.client.fetchAudio?.(chat, msg.id, this.cfg.maxMediaBytes);
+        if (!audio) return [];
+        if (!this.host.modelFacts.accepts(audio.mime)) {
+          this.log.debug('模型不支持这种音频格式，只给文本', { mime: audio.mime });
+          return [];
+        }
+        return [{
+          bytes: audio.bytes,
+          mime: audio.mime,
+          name: audio.name,
+          fallbackText: kind === 'voice' ? 'Telegram 语音消息' : 'Telegram 音频',
+        }];
+      }
+
       if ((kind === 'photo' || kind === 'gif' || kind === 'sticker') && !isAnimated) {
+        if (!this.cfg.autoImages) return [];
         // 已知体积超上限时跳过下载，省流量和磁盘 IO
         if (size > 0 && size > this.cfg.maxMediaBytes) {
           this.log.debug('入站图片体积超过上限，跳过下载', { messageId: msg.id, size, maxBytes: this.cfg.maxMediaBytes });
@@ -838,42 +896,42 @@ export class TelegramWorld implements World {
       this.log.debug('附件没法附带（下载失败或已过期）', { messageId: msg.id, reason: errText(error) });
       return [];
     } finally {
-      // 媒体清理放 finally 异步节流执行，不阻塞图片拉取本身
+      // 媒体清理放 finally 异步节流执行，不阻塞图片/音频拉取本身
       this.pruneMedia();
     }
   }
 
-  /** 授权判定：只响应白名单，其余丢弃（不落库）。 */
-  private gate(msg: Msg): { ok: true; trigger: 'flush' | 'debounce' } | { ok: false; reason: string } {
+  /** 授权判定：非白名单丢弃；白名单群未命中触发条件时标 archiveOnly=true（静默入库、不唤醒模型）。 */
+  private gate(msg: Msg): { ok: true; trigger: 'flush' | 'debounce' } | { ok: false; archiveOnly: boolean; reason: string } {
     const cfg = this.cfg;
     if (msg.chatKind === 'user') {
-      if (!cfg.watchPrivate) return { ok: false, reason: 'watchPrivate=false' };
+      if (!cfg.watchPrivate) return { ok: false, archiveOnly: false, reason: 'watchPrivate=false' };
       const allow = enabledIds(cfg.allowUsers);
       if (!allow.has(msg.chatId) && !(msg.senderId !== undefined && allow.has(msg.senderId))) {
-        return { ok: false, reason: '不在 allowUsers' };
+        return { ok: false, archiveOnly: false, reason: '不在 allowUsers' };
       }
       return { ok: true, trigger: 'flush' };
     }
     if (msg.chatKind === 'channel') {
-      if (!cfg.watchChannel) return { ok: false, reason: 'watchChannel=false' };
+      if (!cfg.watchChannel) return { ok: false, archiveOnly: false, reason: 'watchChannel=false' };
     } else if (!cfg.watchGroup) {
-      return { ok: false, reason: 'watchGroup=false' };
+      return { ok: false, archiveOnly: false, reason: 'watchGroup=false' };
     }
     const allow = enabledIds(cfg.allowChats);
-    if (!allow.has(msg.chatId)) return { ok: false, reason: '不在 allowChats' };
+    if (!allow.has(msg.chatId)) return { ok: false, archiveOnly: false, reason: '不在 allowChats' };
 
-    // S-04：群里不是每条都该唤醒模型——没叫它就只记录
+    // S-04：群里不是每条都该唤醒模型——没叫它就只静默归档（保留上下文，不花 token）
     const wake = shouldWakeForGroup({
       mode: (cfg.groupTrigger ?? DEFAULT_GROUP_TRIGGER) as GroupTriggerMode,
       mentionsMe: msg.mentionsMe === true,
       repliesToMe: msg.replyToId !== undefined && this.isOwnMessageId(msg.chatId, msg.replyToId),
       senderAllowlisted: msg.senderId !== undefined && enabledIds(cfg.allowUsers).has(msg.senderId),
     });
-    if (!wake) return { ok: false, reason: '群消息没叫它（触发条件未满足）' };
+    if (!wake) return { ok: false, archiveOnly: true, reason: '群消息没叫它（静默归档）' };
     return { ok: true, trigger: 'debounce' };
   }
 
-  /** 自己发过的消息 id（按会话记，判定"回复的是不是它"用）。 */
+  /** 自己发过的消息 id（内存 + state.json 持久化，重启后仍能识别回复我 / 对我消息加反应）。 */
   private readonly ownMessageIds = new Map<number, Set<number>>();
 
   private rememberOwnId(chatId: number, messageId: number): void {
@@ -890,10 +948,12 @@ export class TelegramWorld implements World {
       const oldestChat = this.ownMessageIds.keys().next().value;
       if (oldestChat !== undefined) this.ownMessageIds.delete(oldestChat);
     }
+    this.stateStore.rememberOwnId(chatId, messageId, Date.now());
   }
 
   private isOwnMessageId(chatId: number, messageId: number): boolean {
-    return this.ownMessageIds.get(chatId)?.has(messageId) === true;
+    return this.ownMessageIds.get(chatId)?.has(messageId) === true
+      || this.stateStore.hasOwnId(chatId, messageId);
   }
 
   /**
@@ -934,16 +994,13 @@ export class TelegramWorld implements World {
     );
   }
 
-  /** 别人编辑了消息：模型得知道内容变了，否则会一直引用旧说法。 */
+  /** 别人编辑了消息：模型得知道内容变了，否则会一直引用旧说法；群里未命中触发条件时静默归档。 */
   private async handleEdit(msg: Msg): Promise<void> {
     // 自己（含 bot 调用 telegram_edit_message）编辑的消息不唤醒模型
     if (msg.out || msg.viaClient) return;
-    const cfg = this.cfg;
-    if (msg.chatKind === 'user' && !cfg.watchPrivate) return;
-    if (msg.chatKind === 'group' && !cfg.watchGroup) return;
-    if (msg.chatKind === 'channel' && !cfg.watchChannel) return;
-    if (!this.isAllowlisted({ id: msg.chatId, kind: msg.chatKind })) return;
-    const quote = await this.quoteOf(msg);
+    const gate = this.gate(msg);
+    if (!gate.ok && !gate.archiveOnly) return;
+    const quote = gate.ok ? await this.quoteOf(msg) : undefined;
     const text = `[编辑] ${this.render(msg, quote)}`;
     await this.push(
       {
@@ -953,7 +1010,7 @@ export class TelegramWorld implements World {
         senderKey: `chat:${msg.chatId}`,
         ts: new Date().toISOString(),
       },
-      { trigger: msg.chatKind === 'user' ? 'flush' : 'debounce' },
+      gate.ok ? { trigger: gate.trigger } : { deliver: false },
     );
   }
 
@@ -1015,28 +1072,37 @@ export class TelegramWorld implements World {
     }
   }
 
-  private async quoteOf(msg: Msg): Promise<string | undefined> {
-    if (!msg.replyToId) return undefined;
+  /** 拉取被引用消息并顺手写入 quoteCache，供 gate 兜底判定 out=true 与 render 复用。 */
+  private async fetchQuotedMessage(msg: Msg): Promise<Msg | null> {
+    if (!msg.replyToId || !this.client) return null;
     const key = msg.chatId + ':' + msg.replyToId;
-    const cached = this.quoteCache.get(key);
-    if (cached !== undefined) return cached || undefined;
     try {
-      const quoted = await this.client?.getMessage({ id: msg.chatId, kind: msg.chatKind }, msg.replyToId);
+      const quoted = await this.client.getMessage({ id: msg.chatId, kind: msg.chatKind }, msg.replyToId);
       if (!quoted) {
         this.cacheQuote(key, '');
-        return undefined;
+        return null;
       }
       const who = quoted.senderName ? quoted.senderName + ': ' : '';
       const kindNote = quoted.media ? '[' + quoted.media.kind + ']' : '';
       const body = (quoted.text || kindNote).replace(/\s+/g, ' ').trim();
       const value = who + truncate(body, 120);
       this.cacheQuote(key, value);
-      return value || undefined;
+      return quoted;
     } catch (error) {
       // 瞬时网络/RPC 错误不永久写死空缓存，下次还能重试
       this.log.debug('取引用正文失败', { chatId: msg.chatId, messageId: msg.replyToId, reason: errText(error) });
-      return undefined;
+      return null;
     }
+  }
+
+  private async quoteOf(msg: Msg): Promise<string | undefined> {
+    if (!msg.replyToId) return undefined;
+    const key = msg.chatId + ':' + msg.replyToId;
+    const cached = this.quoteCache.get(key);
+    if (cached !== undefined) return cached || undefined;
+    await this.fetchQuotedMessage(msg);
+    const loaded = this.quoteCache.get(key);
+    return loaded || undefined;
   }
 
 
@@ -1091,7 +1157,7 @@ export class TelegramWorld implements World {
         ...(cfg.watchGroup || cfg.watchChannel
           ? [...enabledIds(cfg.allowChats)].map((id) => ({
               id,
-              kind: (id <= -1_000_000_000_000 ? 'channel' : 'group') as ChatRef['kind'],
+              kind: (this.client?.knownChatKind?.(id) ?? (id <= -1_000_000_000_000 ? 'channel' : 'group')) as ChatRef['kind'],
             }))
           : []),
       ].slice(0, 20);
@@ -1223,22 +1289,26 @@ export class TelegramWorld implements World {
     };
   }
 
-  private envCache?: { at: number; vars: Record<string, string> };
+  private envCache?: { at: number; audioCapable: boolean; vars: Record<string, string> };
 
   /**
-   * 模板变量（规划 §12）：`telegram.*` 八件套。
-   * 30 秒缓存——前缀重建比轮次频繁，会话列表/目录扫描没必要每次都做。
+   * 模板变量（规划 §12）：`telegram.*` 九件套。
+   * 30 秒缓存——前缀重建比轮次频繁，会话列表/目录扫描没必要每次都做；
+   * 若活跃模型的音频输入能力变化（如在 Gemini 与 DeepSeek 间切换），立即失效重算。
    * 未登录时不返回 null，而是给出明确说明，方便用户直接引用。
    */
   async envPromptVars(): Promise<Record<string, string>> {
     const now = Date.now();
-    if (this.envCache && now - this.envCache.at < 30_000) return this.envCache.vars;
-    const vars = await this.buildEnvVars();
-    this.envCache = { at: now, vars };
+    const audioCapable = this.modelAcceptsAudio();
+    if (this.envCache && now - this.envCache.at < 30_000 && this.envCache.audioCapable === audioCapable) {
+      return this.envCache.vars;
+    }
+    const vars = await this.buildEnvVars(audioCapable);
+    this.envCache = { at: now, audioCapable, vars };
     return vars;
   }
 
-  private async buildEnvVars(): Promise<Record<string, string>> {
+  private async buildEnvVars(canListenAudio = this.modelAcceptsAudio()): Promise<Record<string, string>> {
     const status = this.auth?.status();
     const conn = this.client?.state();
     const account = status?.account;
@@ -1266,10 +1336,14 @@ export class TelegramWorld implements World {
       })
       .join('\n');
 
+    const ffmpegCmd = cfg.ffmpegPath?.trim() || 'ffmpeg';
+    const hasFfmpeg = await ffmpegAvailable(ffmpegCmd);
     const media = [
-      `- 图片/视频/音频/文件：收发都支持；单文件上限 2GB；给模型看的字节上限 ${Math.round(cfg.maxMediaBytes / 1024 / 1024)}MB。`,
-      `- 语音条：${cfg.ffmpegPath ? `可用（ffmpeg=${cfg.ffmpegPath}，自动转 ogg/opus）` : '未配置 ffmpeg'}`,
-      '- 语音转写：不支持（MTProto 无公开转写接口），收到语音只能拿到文件。',
+      `- 图片/视频/音频/文件：收发都支持（统一用 telegram_send_media）；单文件上限 2GB；给模型直看/直听的附件上限 ${Math.round(cfg.maxMediaBytes / 1024 / 1024)}MB。`,
+      `- 发送语音条：${hasFfmpeg ? `可用（ffmpeg=${ffmpegCmd}，发 .wav/.mp3 等音频时设 as_voice=true 会自动转 ogg/opus，直接调 telegram_send_media）` : '本机未检测到可用 ffmpeg（仅支持直接发 .ogg/.opus 语音条，或安装/配置 ffmpegPath）'}`,
+      canListenAudio
+        ? '- 听取语音条：当前模型原生支持音频输入，收到未超限的语音/音频会自动附带给你直接听懂（无需额外转写）。'
+        : '- 听取语音条：当前模型不支持音频输入，也没有内置语音转写（ASR）；收到语音时只能看到时长标记与音频文件，无法听清内容，请如实告知对方。',
     ].join('\n');
 
     const preferences = [
@@ -1505,10 +1579,13 @@ export class TelegramWorld implements World {
           this.log.warn('replyMode=review 尚未实现，按直发处理', { chatId: chat.id });
         }
         const send = async (): Promise<string> => {
-          await this.showTyping(chat);
+          await this.showTyping(chat, 'typing', opts.topicId);
           const sent = await this.client!.sendText(chat, text, opts);
-          this.rememberOwnId(chat.id, sent.messageId);
-          return `[sent #${sent.messageId} → ${this.chatLabel(chat)}]`;
+          const ids = sent.messageIds?.length ? sent.messageIds : [sent.messageId];
+          for (const id of ids) this.rememberOwnId(chat.id, id);
+          return ids.length > 1
+            ? `[sent ${ids.map((id) => `#${id}`).join(' ')}（自动分 ${ids.length} 段）→ ${this.chatLabel(chat)}]`
+            : `[sent #${sent.messageId} → ${this.chatLabel(chat)}]`;
         };
         // 只能发给监听名单里的会话：名单外的收不到、也唤不醒，没必要往外发
         if (!this.isAllowlisted(chat)) {
@@ -1597,7 +1674,8 @@ export class TelegramWorld implements World {
         this.assertReady();
         const result = await this.client!.download(chat, messageId, this.sessionStore.paths.media);
         // 只有「模型吃这个 MIME」且「没超过上限」才把字节塞进回执——否则只给路径
-        const mime = result.mime;
+        const rawMime = result.mime;
+        const mime = rawMime === 'audio/opus' ? 'audio/ogg' : rawMime;
         const fits = !!mime && result.bytes <= this.cfg.maxMediaBytes;
         const accepted = fits && (this.host?.modelFacts.accepts(mime!) ?? false);
         if (!accepted) return result;
@@ -1654,7 +1732,7 @@ export class TelegramWorld implements World {
         this.assertReady();
         return this.client!.folders();
       },
-      sendAlbum: async (chat, filePaths, caption) => {
+      sendAlbum: async (chat, filePaths, caption, opts) => {
         this.assertReady();
         this.assertCanReach(chat);
         if (!this.isAllowlisted(chat)) {
@@ -1669,7 +1747,8 @@ export class TelegramWorld implements World {
         }
         let ids: number[] = [];
         const doSend = async (): Promise<string> => {
-          const sent = await this.client!.sendAlbum(chat, resolved, caption);
+          await this.showTyping(chat, 'upload_photo', opts?.topicId);
+          const sent = await this.client!.sendAlbum(chat, resolved, caption, opts);
           ids = sent.map((item) => item.messageId);
           for (const id of ids) this.rememberOwnId(chat.id, id);
           return `[album sent] ${ids.length} 张 → ${this.chatLabel(chat)}`;
@@ -1704,6 +1783,7 @@ export class TelegramWorld implements World {
           return { kind: 'denied', message: `[denied] ${policy.reason ?? '这里不能发文件'}` };
         }
 
+        let sentRef: SentRef | null = null;
         const doSend = async (): Promise<string> => {
           this.log.info('发送媒体', {
             chatId: chat.id,
@@ -1711,7 +1791,9 @@ export class TelegramWorld implements World {
             note: source.note ?? '',
             asVoice: !!opts.asVoice,
           });
+          await this.showTyping(chat, actionForMediaFile(source.path, opts.asVoice), opts.topicId);
           const sent = await this.client!.sendFile(chat, source.path, opts);
+          sentRef = sent;
           this.rememberOwnId(chat.id, sent.messageId);
           const id = sent.messageId > 0 ? ` #${sent.messageId}` : '（id 未确认）';
           return `[sent${id} → ${this.chatLabel(chat)}]${source.note ? `（${source.note}）` : ''}`;
@@ -1727,13 +1809,21 @@ export class TelegramWorld implements World {
           );
           if (out.status === 'pending') return { kind: 'pending', message: out.message };
           if (out.status === 'denied') return { kind: 'denied', message: out.message };
-          // 批准后已经发出：补齐返回结构
-          return { kind: 'sent', sent: { chatId: chat.id, messageId: 0, randomId: 0n, date: Math.floor(Date.now() / 1000) }, path: source.path, ...(source.note ? { note: source.note } : {}) };
+          return {
+            kind: 'sent',
+            sent: sentRef ?? { chatId: chat.id, messageId: 0, randomId: 0n, date: Math.floor(Date.now() / 1000) },
+            path: source.path,
+            ...(source.note ? { note: source.note } : {}),
+          };
         }
 
-        const sent = await this.client!.sendFile(chat, source.path, opts);
-        this.rememberOwnId(chat.id, sent.messageId);
-        return { kind: 'sent', sent, path: source.path, ...(source.note ? { note: source.note } : {}) };
+        await doSend();
+        return {
+          kind: 'sent',
+          sent: sentRef!,
+          path: source.path,
+          ...(source.note ? { note: source.note } : {}),
+        };
       },
       // ── 表情包 ────────────────────────────────────────
       searchStickers: async (query, limit) => {
@@ -1754,7 +1844,8 @@ export class TelegramWorld implements World {
         const set = await this.client!.stickerSet(shortName);
         const picked = pickSticker(set.stickers, opts);
         if (!picked) throw new Error(`「${set.title}」里没有可发送的贴纸`);
-        const sent = await this.client!.sendSticker(chat, picked.sticker, opts.replyToId);
+        await this.showTyping(chat, 'choose_sticker', opts.topicId);
+        const sent = await this.client!.sendSticker(chat, picked.sticker, opts.replyToId, opts.topicId);
         this.rememberOwnId(chat.id, sent.messageId);
         return { messageId: sent.messageId, ...(picked.note ? { note: picked.note } : {}) };
       },
@@ -1851,13 +1942,14 @@ export class TelegramWorld implements World {
         this.assertReady();
         return (await this.client!.searchGifs(query)).slice(0, limit);
       },
-      sendGif: async (chat, query, index) => {
+      sendGif: async (chat, query, index, opts) => {
         this.assertReady();
         this.assertCanReach(chat);
         if (!this.isAllowlisted(chat)) {
           throw new Error(`[denied] ${this.chatLabel(chat)} 不在监听名单里，不能主动发 GIF`);
         }
-        const sent = await this.client!.sendGif(chat, query, index);
+        await this.showTyping(chat, 'upload_video', opts?.topicId);
+        const sent = await this.client!.sendGif(chat, query, index, opts);
         this.rememberOwnId(chat.id, sent.messageId);
         return { messageId: sent.messageId, ...(sent.title ? { title: sent.title } : {}) };
       },
@@ -1886,25 +1978,30 @@ export class TelegramWorld implements World {
           throw new Error(`[denied] ${policy.reason ?? '这里不能发图片/文件'}`);
         }
         if (policy.verdict === 'ask') {
+          let sentId = 0;
           const out = await this.guardOp(
             'send_file',
             this.cfg.fileByWhitelisted,
             `给 ${this.chatLabel(chat)} 发送本地图片：${basename(resolved.path)}`,
             String(chat.id),
             async () => {
+              await this.showTyping(chat, 'upload_photo', opts.topicId);
               const sent = await this.client!.sendFile(chat, resolved.path, {
                 ...(opts.replyToId ? { replyToId: opts.replyToId } : {}),
+                ...(opts.topicId ? { topicId: opts.topicId } : {}),
               });
+              sentId = sent.messageId;
               this.rememberOwnId(chat.id, sent.messageId);
               return `[sticker sent #${sent.messageId} → ${this.chatLabel(chat)}]`;
             },
           );
           if (out.status === 'pending') return { messageId: 0, form, pendingMessage: out.message };
           if (out.status === 'denied') throw new Error(out.message);
-          return { messageId: 0, form };
+          return { messageId: sentId, form };
         }
 
         // png/webp/tgs/webm 走 sticker 属性；gif 当动图；jpg 当普通照片
+        await this.showTyping(chat, form === 'photo' ? 'upload_photo' : 'choose_sticker', opts.topicId);
         if (form === 'sticker') {
           const sent = await this.client!.sendLocalSticker(chat, resolved.path, opts);
           this.rememberOwnId(chat.id, sent.messageId);
@@ -1912,6 +2009,7 @@ export class TelegramWorld implements World {
         }
         const sent = await this.client!.sendFile(chat, resolved.path, {
           ...(opts.replyToId ? { replyToId: opts.replyToId } : {}),
+          ...(opts.topicId ? { topicId: opts.topicId } : {}),
         });
         this.rememberOwnId(chat.id, sent.messageId);
         return { messageId: sent.messageId, form };
@@ -2149,7 +2247,9 @@ export class TelegramWorld implements World {
 
     if (/^-?\d+$/.test(text)) {
       const id = Number(text);
-      const kind: ChatRef['kind'] = id > 0 ? 'user' : text.startsWith('-100') ? 'channel' : 'group';
+      const kind: ChatRef['kind'] = id > 0
+        ? 'user'
+        : this.client?.knownChatKind?.(id) ?? (text.startsWith('-100') ? 'channel' : 'group');
       return { ok: true, chat: { id, kind } };
     }
 
@@ -2600,6 +2700,15 @@ function errText(error: unknown): string {
 function truncate(text: string, max: number): string {
   const value = text.replace(/\s+/g, ' ').trim();
   return value.length <= max ? value : `${value.slice(0, max)}…`;
+}
+
+/** 按待发文件类型匹配对应的 Telegram 输入状态动作（正在录音 / 正在发图 / 发视频 / 发文件）。 */
+function actionForMediaFile(filePath: string, asVoice?: boolean): ChatActionKind {
+  if (asVoice) return 'record_voice';
+  const ext = extname(filePath).toLowerCase();
+  if (['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp'].includes(ext)) return 'upload_photo';
+  if (['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'].includes(ext)) return 'upload_video';
+  return 'upload_document';
 }
 
 /** 事件骨架：时间戳用消息自身时间，保证补课时也能看出真实先后。 */

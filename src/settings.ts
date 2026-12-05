@@ -119,7 +119,7 @@ export function behaviorFields(zh: boolean): SettingField[] {
       key: 'maxMediaBytes',
       group: t('媒体', 'Media'),
       label: t('附件体积上限'),
-      hint: t('按 MB 取整；超过这个大小的媒体不会自动附给模型', 'Rounded to whole MB'),
+      hint: t('按 MB 取整；超过这个大小的媒体（图片、音频等）不会自动附给模型', 'Rounded to whole MB; larger images/audio are not attached automatically'),
       type: 'int',
       min: 1,
       max: 100,
@@ -148,7 +148,7 @@ export function behaviorFields(zh: boolean): SettingField[] {
       key: 'typingIndicator',
       group: t('隐私', 'Privacy'),
       label: t('回复前显示「正在输入」'),
-      hint: t('发消息前先上报一次 typing 动作，对方会看到「正在输入…」；只在发文字时触发', 'Show a typing indicator right before sending text'),
+      hint: t('发送前自动按内容类型上报状态（正在输入 / 正在录音 / 正在发送图片或文件等）；默认关', 'Show matching chat action before sending (typing / recording voice / uploading media); off by default'),
       type: 'bool',
     },
     {

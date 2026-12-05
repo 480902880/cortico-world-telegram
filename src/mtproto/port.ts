@@ -16,6 +16,15 @@
 
 export type ChatKind = 'user' | 'group' | 'channel';
 
+/** 发送前的聊天输入状态动作（对应 Telegram 的「正在输入 / 正在录音 / 正在发送图片…」）。 */
+export type ChatActionKind =
+  | 'typing'
+  | 'record_voice'
+  | 'upload_photo'
+  | 'upload_video'
+  | 'upload_document'
+  | 'choose_sticker';
+
 export interface ChatRef {
   /** Telegram 的 chat/user id。supergroup 与 channel 为负数（-100…）。 */
   id: number;
@@ -79,6 +88,8 @@ export interface AccountInfo {
 export interface SentRef {
   chatId: number;
   messageId: number;
+  /** 超长文本自动分段发送时，全部已发出的 message id（按发送顺序）。 */
+  messageIds?: number[];
   /** 本次发送用的 random_id，用于与 updateMessageID 对齐（PLAN §13.4）。 */
   randomId: bigint;
   date: number;
@@ -148,11 +159,13 @@ export interface DownloadResult {
 
 export interface SendFileOptions {
   caption?: string;
-  /** 当语音条发（需要 ogg/opus；其他格式只能当普通音频文件）。 */
+  /** 当语音条发（非 ogg/opus 会自动用 ffmpeg 转码）。 */
   asVoice?: boolean;
   /** 强制按文件发，不压成图片/视频。 */
   forceDocument?: boolean;
   replyToId?: number;
+  /** 论坛话题 id（= 该话题的顶层消息 id）。 */
+  topicId?: number;
 }
 
 export interface StickerSetRef {
@@ -337,11 +350,20 @@ export interface MtprotoPort {
   react(chat: ChatRef, messageId: number, emoji: string): Promise<void>;
   markRead(chat: ChatRef, upToId: number): Promise<void>;
   download(chat: ChatRef, messageId: number, destDir: string): Promise<DownloadResult>;
+  /** 查询已知会话类型缓存（用于准确区分 -100… 超级群与广播频道）。 */
+  knownChatKind?(chatId: number): ChatKind | undefined;
+  /** 发送前上报输入/录音/传图状态。 */
+  sendTyping?(chat: ChatRef, action?: ChatActionKind, topicId?: number): Promise<void>;
   /**
    * 取一条消息里的图片字节（给事件附带用）。
    * 不是图片、超过 maxBytes、或下载失败都返回 null——调用方照常投递文本，不因为图挂了丢消息。
    */
   fetchImage(chat: ChatRef, messageId: number, maxBytes: number): Promise<{ bytes: Uint8Array; mime: string; name: string } | null>;
+  /**
+   * 取一条消息里的语音/音频字节（当且仅当当前活跃模型原生支持音频输入时调用）。
+   * 不是音频、超过 maxBytes、或下载失败都返回 null——调用方照常投递文本。
+   */
+  fetchAudio?(chat: ChatRef, messageId: number, maxBytes: number): Promise<{ bytes: Uint8Array; mime: string; name: string } | null>;
   /**
    * 取消息附件的缩略图（视频预览帧 / 照片小图）。
    * 只下缩略图，不下整个视频——模型能看一眼就够。
@@ -349,10 +371,15 @@ export interface MtprotoPort {
   fetchThumbnail(chat: ChatRef, messageId: number): Promise<{ bytes: Uint8Array; mime: string; name: string } | null>;
   sendFile(chat: ChatRef, filePath: string, opts?: SendFileOptions): Promise<SentRef>;
   /** 一次发多张图（相册，2–10 个）。 */
-  sendAlbum(chat: ChatRef, filePaths: string[], caption?: string): Promise<SentRef[]>;
+  sendAlbum(
+    chat: ChatRef,
+    filePaths: string[],
+    caption?: string,
+    opts?: { replyToId?: number; topicId?: number },
+  ): Promise<SentRef[]>;
   searchStickerSets(query: string): Promise<StickerSetRef[]>;
   stickerSet(shortName: string): Promise<StickerSetInfo>;
-  sendSticker(chat: ChatRef, sticker: StickerInfo, replyToId?: number): Promise<SentRef>;
+  sendSticker(chat: ChatRef, sticker: StickerInfo, replyToId?: number, topicId?: number): Promise<SentRef>;
   /**
    * 把**本地**表情文件当表情发出去（png/webp/tgs/webm）。
    * 不是当图片或文件发——会带上 sticker 属性，Telegram 里显示为表情。
@@ -360,7 +387,7 @@ export interface MtprotoPort {
   sendLocalSticker(
     chat: ChatRef,
     filePath: string,
-    opts?: { emoji?: string; replyToId?: number },
+    opts?: { emoji?: string; replyToId?: number; topicId?: number },
   ): Promise<SentRef>;
   /** 收藏 / 取消收藏单个贴纸。 */
   faveSticker(sticker: StickerInfo, unfave?: boolean): Promise<void>;
@@ -376,7 +403,12 @@ export interface MtprotoPort {
    */
   searchGifs(query: string): Promise<GifResult[]>;
   /** 把搜到的第 index 个 GIF 发出去（当动图文档发，不是当文件）。 */
-  sendGif(chat: ChatRef, query: string, index?: number): Promise<SentRef & { title?: string }>;
+  sendGif(
+    chat: ChatRef,
+    query: string,
+    index?: number,
+    opts?: { replyToId?: number; topicId?: number },
+  ): Promise<SentRef & { title?: string }>;
   /** 置顶 / 取消置顶一条消息（私聊也能置顶，会对双方生效）。 */
   pinMessage(chat: ChatRef, messageId: number, pin?: boolean): Promise<void>;
   /** 归档 / 取消归档（folderId 1 = 归档）。 */

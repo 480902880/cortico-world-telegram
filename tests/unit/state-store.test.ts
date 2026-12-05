@@ -119,6 +119,28 @@ try {
     const { store } = makeStore();
     eq('能读到上次的游标', store.cursor(9)?.lastSeenId, 77);
     eq('没记录的会话为空', store.cursor(123), undefined);
+    eq('旧格式无 ownIds 时 hasOwnId 为 false', store.hasOwnId(9, 77), false);
+  }
+
+  console.log('\n# 自身消息 ID 持久化（重启后不失忆）');
+  {
+    const now = 1_000_000_000;
+    const realStore = new StateStore(paths, { debounceMs: 5, now: () => now, maxOwnIdsPerChat: 3 });
+    realStore.bump(-100123, 50, now);
+    realStore.rememberOwnId(-100123, 10, now);
+    realStore.rememberOwnId(-100123, 20, now);
+    realStore.rememberOwnId(-100123, 20, now); // 去重
+    realStore.rememberOwnId(-100123, 30, now);
+    realStore.rememberOwnId(-100123, 40, now); // 超出 3 条上限，淘汰 10
+    realStore.bump(-100123, 60, now + 100); // bump 不能冲掉 ownIds
+    await realStore.close();
+
+    // 模拟重启：新建 StateStore 实例从磁盘读回
+    const reloaded = new StateStore(paths, { debounceMs: 5, now: () => now + 200 });
+    eq('重启后保留游标', reloaded.cursor(-100123)?.lastSeenId, 60);
+    eq('重启后保留最近 3 条 ownIds', reloaded.ownIds(-100123), [20, 30, 40]);
+    ok('未淘汰的 id 命中', reloaded.hasOwnId(-100123, 30));
+    ok('已淘汰的 id 不命中', !reloaded.hasOwnId(-100123, 10));
   }
 } finally {
   rmSync(root, { recursive: true, force: true });

@@ -1,8 +1,9 @@
-# Coopanion Telegram 个人账号 World — 实施方案（v0.2.0 重写）
+# Coopanion Telegram 个人账号 World — 实施方案（v0.2.0 初始架构归档）
 
-> 状态：**待确认，未开始编码**。
-> 检查对象：Coopanion 0.2.19 / Cortico World API v6（2026-11-10 实机）。
-> 结论：契约足够，GramJS 可直接跑在 World 进程内，**不需要 Gateway、不需要改核心**。
+> 状态：**历史架构设计文档**（当前已演进并实现至 **v0.45.0**）。
+> 早期检查对象：Coopanion 0.2.19 / Cortico World API v6（2026-11-10 实机）。
+> 现行能力、变更与剩余清单请以根目录 [`README.md`](../README.md)、[`CHANGELOG.md`](../CHANGELOG.md)、[`SECURITY.md`](../SECURITY.md) 及 [`docs/TODO.md`](TODO.md)、[`docs/REMAINING.md`](REMAINING.md) 为准。
+> 关键架构演进：底层 MTProto 库已由 GramJS 统一迁至 `teleproto`（v0.41.0）；支持系统代理动态传输（v0.44.0）；支持模型自适应直听语音/音频、原生 `@提及`、>4096 自动分段、群未触发静默归档与自身消息 ID 跨重启持久化（v0.45.0）。
 
 ---
 

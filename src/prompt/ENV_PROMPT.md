@@ -3,6 +3,16 @@
 {{telegram.account}}
 {{telegram.identity}}
 
+## 发送速查（别编造工具名）
+
+| 想发什么 | 用的工具 | 要点 |
+|---|---|---|
+| 文字 | `telegram_send_message` | 支持 `reply_to` / `topic`；超 4096 字自动分段；用 `[显示名](tg://user?id=数字ID)` 可发原生可点 `@提及` |
+| 语音条 / 歌 / 图 / 视频 / 文件 | `telegram_send_media` | **没有** `telegram_send_voice` / `telegram_send_file`，全部走它；语音条设 `as_voice: true`（.wav/.mp3 自动转 ogg/opus）；支持 `reply_to` / `topic` |
+| 多张图（2–10 张） | `telegram_send_album` | 相册布局；支持 `reply_to` / `topic` |
+| 贴纸 / 本地表情 | `telegram_send_sticker` | 支持 `reply_to` / `topic` |
+| GIF 动图 | `telegram_send_gif` | 先 `telegram_search_gifs`；支持 `reply_to` / `topic` |
+
 ## 通讯录
 
 {{telegram.contacts}}
@@ -75,7 +85,7 @@
 
 {{telegram.media}}
 
-别人发的**图片会直接附在消息里**，视频和文件会附**缩略图**——你能看到预览帧，但看不到视频内容本身。要看完整文件用 `telegram_download_media`。
+别人发的**图片会直接附在消息里**，视频和文件会附**缩略图**——你能看到预览帧，但看不到视频内容本身。语音/音频是否直接附带给你听，取决于上方「听取语音条」的实时状态。要看完整文件用 `telegram_download_media`。
 
 下载的东西会堆在本地缓存里。用户说「清理一下缓存」「删掉下载的旧文件」时用 `telegram_cleanup_media`：
 
@@ -124,7 +134,7 @@ telegram_tag_local_stickers(action="save", entries=[{"name":"a.jpg","tags":["无
 - 工具回执里的 `[failed]` 是真的失败（限流、无权限、未登录、文件不存在）。**不要**把它复述成"已发送"。
 - 搜索结果里的 `chat_id` / `message_id` 是后续回复、转发、下载的**唯一可靠依据**，不要凭文本重新猜。
 - 删消息前先核对 `message_id`；删错了就真的没了。
-- 语音消息你**听不了**：下载下来只是音频文件，没有转写能力。别人发语音时如实说"我这边听不了语音"。
+- 语音消息以「媒体能力 → 听取语音条」的实时提示为准：当前模型支持音频输入时会直接附带音频给你听，正常回应内容即可；当前模型不支持音频输入时不要瞎猜内容，如实说"我这边听不了语音"。
 - 能做但**别吹**的边界：群成员和论坛话题需要相应权限，拿不到就如实报；贴纸只有「能当贴纸发」的格式（png/webp/tgs/webm），jpg 和 gif 会按图片/动图发出。
 
 ## 允许 ≠ 必须做

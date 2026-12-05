@@ -2,7 +2,7 @@
 
 - 探针：`scripts/probe.mts`（`npm run probe`，离线静态段）
 - 环境：Windows / Node 20+ / tsx 4.x
-- 实测时间：2026-11-10（0.44.0 补充验证 `teleproto/network` 传输层与 `messages.GetForumTopics` 参数）
+- 实测时间：2026-11-10（0.44.0 补充验证 `teleproto/network` 传输层与 `messages.GetForumTopics` 参数；0.45.0 补充验证 `Api.InputMessageEntityMentionName`、`utils.getInputUser`、`Api.messages.SetTyping` 的 `topMsgId` + 6 类 `SendMessage*Action` 及 `client.sendFile` 原生 `InputReplyToMessage` 支持）
 - 被测：`teleproto@1.233.0`、`telegram@2.26.21`（npm 上是 2.26.22 发布的 GramJS，末版）
 
 ## 1. 静态兼容结果（11/11 全通过，两库相同）
@@ -21,14 +21,16 @@
 | 自身消息关联通道 | OK（`UpdateMessageID`） | OK（`UpdateMessageID`） |
 | 不联网构造 client | OK | OK |
 
-## 2. 三个必须记住的差异
+## 2. 必须记住的关键差异
 
 | # | 差异 | 影响 | 处置 |
 |---|---|---|---|
 | 1 | **论坛话题换了命名空间与参数名**：gramjs 用 `Api.channels.GetForumTopics({ channel })`；teleproto 已迁到 `Api.messages.GetForumTopics({ peer })` | 直接抄 gramjs 示例会报 “not a function” 或 “Required object peer is undefined” | 适配层 `lib.ts` 返回命名空间 `ns`，`client.ts` 按 `ns` 自动传 `peer` 或 `channel`，业务层只调 `port.topics()` |
 | 2 | **`message` 构造器已无 `random_id`**（两库一致，现代 layer 移除） | 原计划「用 `message.randomId` 认出自己发的消息」**不成立** | 改用 `updateMessageID{ id, random_id }` 关联（§13.4 已改） |
 | 3 | **传输层与代理**：teleproto 1.233.0 通过 `teleproto/network` 提供 `HttpProxyTransport` / `SocksTransport` / `MTProxyTransport` / `NetSocket`（旧 `proxy` 选项已标 `@deprecated`） | 传 `transport` 取代旧 `proxy` 可动态切换系统代理与直连 | `lib.ts` 懒加载 `teleproto/network`，`proxy.ts` 基于 `NetSocket` 构建 `AutoProxyTransport` |
-| 4 | 包体积/依赖：telegram 2.05MB / 226 files；teleproto 5.01MB / 433 files，依赖 `cifrante`(native crypto) `socks` `buffer` `big-integer` `node-localstorage` `mime`，启动日志 `crypto: native` | 安装体积、原生加密路径不同 | teleproto 走 Node 原生 crypto，CPU 开销更低；体积大 3MB 可接受 |
+| 4 | **`InputMessageEntityMentionName` 需要 `InputUser` 而非 `InputPeerUser`** | `client.getInputEntity(userId)` 返回 `InputPeerUser`，直接传入实体会类型不匹配 | `client.ts` 通过 `utilsApi.getInputUser()`（并带字段兜底）转为 `Api.InputUser` / `Api.InputUserSelf`；解析失败时降级为纯显示名 |
+| 5 | **动态输入状态构造器参数差异** | `SendMessageUpload{Photo,Video,Document}Action` 必填 `{ progress: 0 }`，而 `Typing`/`RecordAudio`/`ChooseSticker` 无参 | 统一封装在 `client.ts` 的 `buildChatAction()`，配合 `Api.messages.SetTyping({ peer, action, topMsgId? })` |
+| 6 | 包体积/依赖：telegram 2.05MB / 226 files；teleproto 5.01MB / 433 files，依赖 `cifrante`(native crypto) `socks` `buffer` `big-integer` `node-localstorage` `mime`，启动日志 `crypto: native` | 安装体积、原生加密路径不同 | teleproto 走 Node 原生 crypto，CPU 开销更低；体积大 3MB 可接受 |
 
 ## 3. 结论
 

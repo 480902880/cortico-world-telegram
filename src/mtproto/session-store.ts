@@ -167,10 +167,12 @@ export class SessionStore {
 export interface ChatCursor {
   lastSeenId: number;
   lastSeenTs: number;
+  /** 最近本账号在该会话发出的消息 id（重启后仍能识别回复我 / 对我消息加反应）。 */
+  ownIds?: number[];
 }
 
 export interface RunState {
-  /** chatId → 已处理到的最大 message id。 */
+  /** chatId → 已处理到的最大 message id 与最近自身消息 id。 */
   chats: Record<string, ChatCursor>;
 }
 
@@ -181,6 +183,8 @@ export interface StateStoreOptions {
   keepDays?: number;
   /** 会话游标总数上限（默认 2000）。 */
   maxChats?: number;
+  /** 每个会话持久化保留的自身消息 id 上限（默认 100）。 */
+  maxOwnIdsPerChat?: number;
   now?: () => number;
   /** 注入写盘实现（测试用）。 */
   write?: (path: string, body: string) => Promise<void>;
@@ -194,6 +198,7 @@ export class StateStore {
   private readonly debounceMs: number;
   private readonly keepMs: number;
   private readonly maxChats: number;
+  private readonly maxOwnIdsPerChat: number;
   private readonly now: () => number;
   private readonly write: (path: string, body: string) => Promise<void>;
 
@@ -204,6 +209,7 @@ export class StateStore {
     this.debounceMs = Math.max(0, opts.debounceMs ?? 1000);
     this.keepMs = Math.max(1, opts.keepDays ?? 30) * 24 * 3600_000;
     this.maxChats = Math.max(1, opts.maxChats ?? 2000);
+    this.maxOwnIdsPerChat = Math.max(1, opts.maxOwnIdsPerChat ?? 100);
     this.now = opts.now ?? (() => Date.now());
     this.write = opts.write ?? writeSecretAsync;
   }
@@ -219,7 +225,14 @@ export class StateStore {
       const chats: Record<string, ChatCursor> = {};
       for (const [k, v] of Object.entries(parsed.chats ?? {})) {
         if (v && typeof v === 'object' && Number.isFinite(v.lastSeenId)) {
-          chats[k] = { lastSeenId: Number(v.lastSeenId), lastSeenTs: Number(v.lastSeenTs) || 0 };
+          const ownIds = Array.isArray(v.ownIds)
+            ? [...new Set(v.ownIds.map(Number).filter((id) => Number.isFinite(id) && id > 0))].slice(-this.maxOwnIdsPerChat)
+            : undefined;
+          chats[k] = {
+            lastSeenId: Number(v.lastSeenId),
+            lastSeenTs: Number(v.lastSeenTs) || 0,
+            ...(ownIds && ownIds.length ? { ownIds } : {}),
+          };
         }
       }
       this.cache = { chats };
@@ -235,9 +248,45 @@ export class StateStore {
     const key = String(chatId);
     const prev = state.chats[key];
     if (prev && prev.lastSeenId >= messageId) return;
-    state.chats[key] = { lastSeenId: messageId, lastSeenTs: at };
+    state.chats[key] = {
+      lastSeenId: messageId,
+      lastSeenTs: at,
+      ...(prev?.ownIds?.length ? { ownIds: prev.ownIds } : {}),
+    };
     this.dirty = true;
     this.schedule();
+  }
+
+  /** 记录本账号发出的消息 id（去重、有界、攒批落盘，重启后不失忆）。 */
+  rememberOwnId(chatId: number, messageId: number, at = Date.now()): void {
+    if (!Number.isFinite(messageId) || messageId <= 0) return;
+    const state = this.read();
+    const key = String(chatId);
+    const prev = state.chats[key];
+    const list = prev?.ownIds ? [...prev.ownIds] : [];
+    if (list.includes(messageId)) return;
+    list.push(messageId);
+    if (list.length > this.maxOwnIdsPerChat) {
+      list.splice(0, list.length - this.maxOwnIdsPerChat);
+    }
+    state.chats[key] = {
+      lastSeenId: prev?.lastSeenId ?? 0,
+      lastSeenTs: Math.max(prev?.lastSeenTs ?? 0, at),
+      ownIds: list,
+    };
+    this.dirty = true;
+    this.schedule();
+  }
+
+  /** 是否是本账号在该会话发出的最近消息。 */
+  hasOwnId(chatId: number, messageId: number): boolean {
+    if (!Number.isFinite(messageId) || messageId <= 0) return false;
+    return this.read().chats[String(chatId)]?.ownIds?.includes(messageId) === true;
+  }
+
+  /** 某会话已持久化的最近自身消息 id。 */
+  ownIds(chatId: number): number[] {
+    return [...(this.read().chats[String(chatId)]?.ownIds ?? [])];
   }
 
   private schedule(): void {

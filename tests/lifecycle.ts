@@ -4,7 +4,7 @@
  * 跑法：npx tsx tests/lifecycle.ts
  */
 
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -170,6 +170,162 @@ async function main(): Promise<void> {
   const st2 = (await wCred2.webUi('zh').invoke!('status', 'status', [])) as any;
   ok('重启后生效的是 .env 里的自定义 api_id', st2?.credentials?.apiId === 27858987 && st2?.credentials?.source === 'env', JSON.stringify(st2?.credentials));
   await wCred2.stop();
+
+  console.log('\n# 0.45.0：模型自适应听语音 + 群静默归档 + ownIds 跨重启 + 动态输入状态 + 超级群判定');
+  {
+    const subDir = mkdtempSync(join(tmpdir(), 'tg-life-045-'));
+    try {
+      let acceptsAudio = true;
+      const events: Array<{ event: any; opts: any }> = [];
+      const dynamicHost = {
+        ...host,
+        modelFacts: {
+          accepts: (mime: string) => mime.startsWith('image/') || (acceptsAudio && mime.startsWith('audio/')),
+        },
+        pushEvent: async (e: any, opts: any = {}) => {
+          events.push({ event: e, opts });
+          return { ...e, cursor: events.length, origin: 'external' };
+        },
+      };
+
+      // 预先写入一份跨重启的 state.json，记录群 -100999 里之前发过的消息 #88
+      mkdirSync(join(subDir, 'telegram'), { recursive: true });
+      writeFileSync(
+        join(subDir, 'telegram', 'state.json'),
+        JSON.stringify({ chats: { '-100999': { lastSeenId: 88, lastSeenTs: Date.now(), ownIds: [88] } } }),
+        'utf8',
+      );
+      const voiceFile = join(subDir, 'workspace', 'sample.ogg');
+      mkdirSync(join(subDir, 'workspace'), { recursive: true });
+      writeFileSync(voiceFile, Buffer.from('OggS-dummy-audio'));
+
+      const cfg045: any = {
+        ...telegramDefaults(),
+        watchPrivate: true,
+        watchGroup: true,
+        groupTrigger: 'mention_or_reply',
+        typingIndicator: true,
+        mergeWindowMs: 0,
+        allowUsers: [{ id: 10001, enabled: true }],
+        allowChats: [{ id: -100999, enabled: true }],
+      };
+      const w045 = new TelegramWorld({
+        id: 'telegram',
+        cfg: cfg045,
+        timezone: 'Asia/Shanghai',
+        botName: 'probe',
+        botDir: subDir,
+        packageDir: subDir,
+        dataDir: subDir,
+        repoRoot: subDir,
+        secret: () => '',
+        storeSecret: () => {},
+        persist: () => {},
+        restart: async () => {},
+      } as any);
+      await w045.start(dynamicHost as any);
+
+      // 1) 实时切换模型音频能力时，telegram.media 立即更新（不吃 30 秒旧缓存）
+      const mediaOn = (await w045.envPromptVars())['telegram.media'] ?? '';
+      ok('支持音频模型时 telegram.media 声明可直听语音', mediaOn.includes('原生支持音频输入'), mediaOn);
+      acceptsAudio = false;
+      const mediaOff = (await w045.envPromptVars())['telegram.media'] ?? '';
+      ok('切换为纯文本/图片模型后 telegram.media 立即改为不可听', mediaOff.includes('不支持音频输入'), mediaOff);
+
+      // 注入轻量模拟 client，离线验证入站与出站链路
+      let fetchAudioCalls = 0;
+      const typedActions: Array<{ chatId: number; action?: string; topicId?: number }> = [];
+      const mockClient: any = {
+        state: () => ({ status: 'online', since: Date.now() }),
+        knownChatKind: (id: number) => (id === -100999 ? 'group' : undefined),
+        peerFloodedUntil: () => 0,
+        userInfo: async () => ({ id: 10001, firstName: 'Alice', bot: false }),
+        getMessage: async () => null,
+        fetchAudio: async () => {
+          fetchAudioCalls += 1;
+          return { bytes: new Uint8Array([1, 2, 3, 4]), mime: 'audio/ogg', name: 'voice-1.ogg' };
+        },
+        sendTyping: async (chat: any, action?: string, topicId?: number) => {
+          typedActions.push({ chatId: chat.id, action, topicId });
+        },
+        sendText: async (chat: any) => ({ chatId: chat.id, messageId: 501, randomId: 1n, date: 1 }),
+        sendFile: async (chat: any) => ({ chatId: chat.id, messageId: 502, randomId: 2n, date: 1 }),
+        disconnect: async () => {},
+      };
+      (w045 as any).client = mockClient;
+      (w045 as any).auth = { status: () => ({ step: 'authorized', account: { id: 999, firstName: 'Cafe' } }) };
+
+      // 2) 白名单群里未 @ 也未回复的消息：静默归档（deliver: false），且不拉音频
+      acceptsAudio = true;
+      await (w045 as any).handleMessage({
+        chatId: -100999,
+        chatKind: 'group',
+        id: 200,
+        date: Math.floor(Date.now() / 1000),
+        text: '群友闲聊',
+        senderId: 20002,
+        senderName: '路人',
+        out: false,
+        media: { kind: 'voice', mime: 'audio/ogg', durationSec: 3, size: 1024 },
+      });
+      const archived = events.at(-1);
+      ok('群未命中触发条件时静默归档而非丢弃', archived?.event?.text?.includes('群友闲聊') && archived?.opts?.deliver === false, JSON.stringify(archived));
+      ok('静默归档不下载入站语音', fetchAudioCalls === 0, String(fetchAudioCalls));
+
+      // 3) 回复跨重启持久化的 ownId #88：唤醒模型，且支持音频模型时自动附带语音 blob
+      await (w045 as any).handleMessage({
+        chatId: -100999,
+        chatKind: 'group',
+        id: 201,
+        date: Math.floor(Date.now() / 1000),
+        text: '',
+        senderId: 20002,
+        senderName: '路人',
+        replyToId: 88,
+        out: false,
+        media: { kind: 'voice', mime: 'audio/ogg', durationSec: 5, size: 2048 },
+      });
+      const woke = events.at(-1);
+      ok('重启后回复旧消息 #88 仍能唤醒模型', woke?.opts?.deliver !== false && woke?.opts?.trigger === 'debounce', JSON.stringify(woke?.opts));
+      ok('音频模型自动附带语音 blob', woke?.event?.blobs?.length === 1 && woke.event.blobs[0].mime === 'audio/ogg' && fetchAudioCalls === 1);
+
+      // 4) 切回不支持音频的模型：收到语音不调 fetchAudio，正常投递文本
+      acceptsAudio = false;
+      await (w045 as any).handleMessage({
+        chatId: 10001,
+        chatKind: 'user',
+        id: 202,
+        date: Math.floor(Date.now() / 1000),
+        text: '',
+        senderId: 10001,
+        senderName: 'Alice',
+        out: false,
+        media: { kind: 'voice', mime: 'audio/ogg', durationSec: 4, size: 2048 },
+      });
+      const noAudio = events.at(-1);
+      ok('非音频模型收到语音跳过下载且正常投递', fetchAudioCalls === 1 && !noAudio?.event?.blobs?.length && noAudio?.opts?.trigger === 'flush');
+
+      // 5) 超级群 -100999 走 knownChatKind 识别为 group 而非 channel
+      const resolvedGroup = await (w045 as any).resolveChat('-100999');
+      ok('数字超级群 id 优先采用缓存类型 group', resolvedGroup?.ok && resolvedGroup.chat.kind === 'group', JSON.stringify(resolvedGroup));
+
+      // 6) 动态输入状态：发文字 → typing，发语音条 → record_voice
+      const sendMsgTool = w045.tools().find((t) => t.name === 'telegram_send_message')!;
+      const sendMediaTool = w045.tools().find((t) => t.name === 'telegram_send_media')!;
+      await sendMsgTool.handler({ to: '10001', text: '测试' }, { role: 'main', log } as any);
+      await sendMediaTool.handler({ to: '10001', file_path: voiceFile, as_voice: true, topic: 12 }, { role: 'main', log } as any);
+      ok(
+        '发文字与语音条分别触发 typing / record_voice 动态状态',
+        typedActions.some((a) => a.action === 'typing')
+          && typedActions.some((a) => a.action === 'record_voice' && a.topicId === 12),
+        JSON.stringify(typedActions),
+      );
+
+      await w045.stop();
+    } finally {
+      rmSync(subDir, { recursive: true, force: true });
+    }
+  }
 
   console.log(`\n结果：${passed} 通过 / ${failed} 失败`);
   if (failed > 0) process.exitCode = 1;

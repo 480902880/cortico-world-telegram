@@ -79,7 +79,7 @@ export interface TelegramConfigSection {
   ownerUserId: number;
   /**
    * 白名单**私聊真人**要求发送「文件 / 图片 / 个人材料」时的策略。
-   * uto 直接发、sk 先问主人、deny 一律拒绝。
+   * auto 直接发、ask 先问主人、deny 一律拒绝。
    * 群 / 频道 / TG bot 账号不受此项影响——那些会话只能交流、发表情、发语音与翻唱。
    */
   fileByWhitelisted: GuardPolicy;

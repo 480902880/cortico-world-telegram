@@ -117,8 +117,8 @@ export const TELEGRAM: WorldDefinition<TelegramConfigSection> = {
         en: 'Lists members with paging, admins-only and name search.',
       },
       telegram_send_message: {
-        zh: '以本账号向指定会话发一条文字消息（可引用回复）。',
-        en: 'Sends a text message as this account, optionally quoting a message.',
+        zh: '以本账号发文字（支持引用、话题、原生 @提及 与超 4096 字自动分段）。',
+        en: 'Sends a text message as this account (supports replies, topics, native @mentions and auto-chunking >4096 chars).',
       },
       telegram_read_messages: {
         zh: '读某个会话最近的消息（发信人、时间、正文、媒体类型）。',
@@ -165,8 +165,8 @@ export const TELEGRAM: WorldDefinition<TelegramConfigSection> = {
         en: "Searches GIFs through the @gif inline bot (Chinese works).",
       },
       telegram_send_gif: {
-        zh: '发送搜到的某个 GIF（按序号）。',
-        en: 'Sends one GIF by index.',
+        zh: '发送搜到的某个 GIF（按序号，支持引用与话题）。',
+        en: 'Sends one GIF by index, optionally quoting a message or targeting a topic.',
       },
       telegram_tag_local_stickers: {
         zh: '给本地表情打语义标签（看图 → 写关键词和适用场景），之后能按意思挑。',
@@ -177,8 +177,8 @@ export const TELEGRAM: WorldDefinition<TelegramConfigSection> = {
         en: 'Lists sticker sources: the local folder plus installed Telegram packs.',
       },
       telegram_send_sticker: {
-        zh: '发一个表情：来自 Telegram 包（序号/emoji）或本地表情包目录的文件。',
-        en: 'Sends one sticker from a pack or from a local file.',
+        zh: '发一个表情：来自 Telegram 包（序号/emoji）或本地目录，支持引用与话题。',
+        en: 'Sends one sticker from a pack or local file, with optional reply/topic.',
       },
       telegram_fave_sticker: {
         zh: '收藏 / 取消收藏单个贴纸。',
@@ -197,8 +197,8 @@ export const TELEGRAM: WorldDefinition<TelegramConfigSection> = {
         en: 'Lists installed sticker packs.',
       },
       telegram_download_media: {
-        zh: '把某条消息里的图片/视频/语音/文件下载到本地；图片会顺便附给你看。',
-        en: "Downloads one message's media; images are attached so the model can see them.",
+        zh: '把某条消息里的图片/视频/语音/文件下载到本地；图片和（支持音频模型时的）语音会直接附带。',
+        en: "Downloads one message's media; images (and audio when the active model accepts audio) are attached directly.",
       },
       telegram_find_local_media: {
         zh: '在配置的资源目录里找最近生成的语音/图片/视频/文件。',
@@ -233,12 +233,12 @@ export const TELEGRAM: WorldDefinition<TelegramConfigSection> = {
         en: 'Cleans the downloaded-media cache (by age, or everything).',
       },
       telegram_send_album: {
-        zh: '一次发 2–10 张图（相册）。',
-        en: 'Sends 2–10 photos as one album.',
+        zh: '一次发 2–10 张图/视频（相册，支持引用与话题）。',
+        en: 'Sends 2–10 photos/videos as one album, with optional reply/topic.',
       },
       telegram_send_media: {
-        zh: '把本地文件以本账号发出去（图片/视频/音频/文件，可当语音条）。',
-        en: 'Sends a local file as this account, optionally as a voice message.',
+        zh: '发本地文件（语音条/歌/图/视频/文件统一走它；as_voice 自动转 ogg/opus，支持引用与话题）。',
+        en: 'Sends a local file (voice note, song, photo, video or document; as_voice auto-converts via ffmpeg; supports reply/topic).',
       },
     }),
     events: [
