@@ -6,6 +6,7 @@
 import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { probeDeps, resolvePackageRoot } from '../../src/deps.ts';
 
@@ -41,7 +42,7 @@ try {
     const fakeRoot = join(root, 'pkg-a');
     mkdirSync(join(fakeRoot, 'src'), { recursive: true });
     writeFileSync(join(fakeRoot, 'package.json'), JSON.stringify({ name: 'cortico-world-telegram' }));
-    const moduleUrl = new URL(`file:///${join(fakeRoot, 'src', 'world.ts').replace(/\\/g, '/')}`);
+    const moduleUrl = pathToFileURL(join(fakeRoot, 'src', 'world.ts'));
     const wrongFallback = join(root, 'deployment');
     mkdirSync(wrongFallback, { recursive: true });
     eq('从模块位置找到包根', resolvePackageRoot(moduleUrl.href, wrongFallback), fakeRoot);
@@ -49,7 +50,7 @@ try {
     const other = join(root, 'pkg-b');
     mkdirSync(join(other, 'src'), { recursive: true });
     writeFileSync(join(other, 'package.json'), JSON.stringify({ name: 'some-other-world' }));
-    const otherUrl = new URL(`file:///${join(other, 'src', 'index.ts').replace(/\\/g, '/')}`);
+    const otherUrl = pathToFileURL(join(other, 'src', 'index.ts'));
     eq('名字对不上就退回 fallback', resolvePackageRoot(otherUrl.href, wrongFallback), wrongFallback);
   }
 

@@ -46,8 +46,9 @@ try {
       [driveRoot, '盘符根'],
       ['C:\\Windows', 'Windows 目录'],
       ['C:\\Windows\\System32', 'System32'],
-      [process.env.USERPROFILE ?? '', '用户主目录'],
+      [process.env.USERPROFILE ?? process.env.HOME ?? '', '用户主目录'],
       [process.platform === 'win32' ? 'C:\\Users' : '/home', '用户主目录父级'],
+      [process.platform === 'win32' ? '' : '/etc', 'Linux 系统目录'],
       ['\\\\localhost\\C$\\Windows', 'UNC 管理共享'],
       ['\\\\server\\share', 'UNC 共享根'],
       ['', '空'],
@@ -101,7 +102,8 @@ try {
   console.log('\n# 显示名不暴露完整路径');
   {
     const label = dirLabel(sub);
-    ok('只留末两级', label.includes('rvc') && !label.includes(tmpdir().split('\\').pop() ?? '___'), label);
+    const tmpLeaf = tmpdir().split(/[\\/]/).filter(Boolean).pop() ?? '___';
+    ok('只留末两级', label.includes('rvc') && !label.includes(tmpLeaf), label);
   }
 } finally {
   rmSync(root, { recursive: true, force: true });
