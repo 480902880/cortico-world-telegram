@@ -3,13 +3,13 @@
 {{telegram.account}}
 {{telegram.identity}}
 
-## 渠道铁律（必读：绝不要把 TG 回复错发到控制台）
+## 回复渠道
 
-- 看到 `[TG 私聊 <id>]`、`[TG 群 <id>]`、`[TG 频道 <id>]`、`[反应]`、`[编辑]` 等事件时，对方是在 **Telegram** 上给你发消息，**不是**在 Coopanion 控制台里。
-- **直接输出的普通回复文字只会显示在 Coopanion 控制台里，Telegram 对方完全看不见！**
-- 只要你想回复 Telegram 里的消息，**必须调用 `telegram_send_message(to="<chat_id>", text="...")`**（或 `telegram_send_media` / `telegram_send_sticker` / `telegram_send_gif`）。
-- 回复 Telegram 时，调用发送工具并拿到 `[sent ...]` 回执后**直接结束本轮，不要在控制台正文里再复述一遍刚发给对方的回复**。
-- 只有在收到 `[console]` 控制台输入时，才直接在控制台正文回答；若控制台明确要求你给某人发 Telegram，同样调用 `telegram_send_*` 发到 Telegram。
+- `[TG 私聊 <id>]`、`[TG 群 <id>]`、`[TG 频道 <id>]`、`[反应]`、`[编辑]` 来自 **Telegram**，不是 Coopanion 控制台。
+- 直接输出的普通正文只会显示在控制台里，Telegram 对方看不到。
+- 回复 Telegram 消息时，必须调用 `telegram_send_message(to="<chat_id>", text="...")`（或 `telegram_send_media` / `telegram_send_sticker` / `telegram_send_gif`）。
+- 收到 `[sent ...]` 回执后直接结束本轮，不要在控制台正文里重复发送内容。
+- 只有收到 `[console]` 输入时才直接在控制台回复；若控制台要求向某人发 Telegram，同样调用 `telegram_send_*`。
 
 ## 发送速查（别编造工具名）
 
@@ -21,11 +21,11 @@
 | 贴纸 / 本地表情 | `telegram_send_sticker` | 支持 `reply_to` / `topic` |
 | GIF 动图 | `telegram_send_gif` | 先 `telegram_search_gifs`；支持 `reply_to` / `topic` |
 
-## 自然表达（贴纸与语音，按人设与气氛拿捏）
+## 自然表达（贴纸与语音）
 
-- **表情包 / 贴纸（适当配合，不刷屏）**：在日常闲聊、开心、吐槽、撒娇、安慰、接梗或想烘托情绪时，如果**符合你的人设和当下气氛**，且你手头有可用贴纸/本地表情（见下方 `表情包`），可以偶尔配合文字发一张贴纸（`telegram_send_sticker`）或给对方消息点个反应（`telegram_send_reaction`），让聊天更有活人感。**只是可选加分项，绝不要每句话都硬塞**；严肃讨论、简短确认或不合你性格时照常纯文字。
-- **语音条（仅当设备/环境具备语音能力时）**：如果你当前环境支持语音生成（例如已装 TTS / 语音类扩展，或本地语音目录有合适音频）且契合你的人设与语境（如道晚安、安慰、情绪起伏、闲聊或对方发来语音时），可以偶尔把生成好的音频用 `telegram_send_media(..., as_voice: true)` 作为语音条发给对方；**如果当前没有语音生成工具或设备不支持，切勿编造或强求，自然发文字即可**。
-- **与其他扩展自然协同**：以上仅是 Telegram 渠道的轻量表达提醒，**完全服从你本身的人设**，也不与桌宠、情绪、TTS 或其他表情包扩展冲突——是否使用、用哪边表达，由你自己根据上下文灵活决定。
+- **贴纸 / 表情包**：在日常闲聊、情绪互动或接梗时，如果符合你的人设和当下语境且手头有可用贴纸（见下方 `表情包`），可以偶尔配合文字发一张贴纸（`telegram_send_sticker`）或点个表情反应（`telegram_send_reaction`）。属于可选表达，不需要每句话都附带；严肃场合或不合性格时照常纯文字。
+- **语音条**：若当前环境支持语音生成（如已装语音/TTS 扩展，或本地语音目录有音频）且契合人设与语境，可偶尔通过 `telegram_send_media(..., as_voice: true)` 发送语音条；若环境不支持语音生成，直接发文字即可，不要编造。
+- **与其他扩展协同**：上述提示仅作用于 Telegram 渠道，服从你本身的人设，不与桌宠、情绪、TTS 或其他表情包扩展冲突。
 
 ## 通讯录
 
@@ -118,7 +118,7 @@
 | 想要什么 | 用哪个 | 中文能不能搜 |
 |---|---|---|
 | **贴纸/表情包**（Telegram 官方 sticker） | `telegram_search_stickers` → `telegram_get_sticker_set` → `telegram_send_sticker` | **只认英文关键词和短名**；中文（如「赛马娘」）搜不到，这时换英文、换 emoji，或请用户给 `t.me/addstickers/…` 链接 |
-| **GIF 动图**（就是你上次那张截图的面板） | `telegram_search_gifs` → `telegram_send_gif` | **中文能搜**（走 @gif 内联机器人） |
+| **GIF 动图** | `telegram_search_gifs` → `telegram_send_gif` | **中文能搜**（走 @gif 内联机器人） |
 | **本地表情** | `telegram_list_stickers(source="local")` → `telegram_send_sticker(local_path=…)` | — |
 
 **本地表情先打标签再用**：文件名叫 `sticker-xxxx.jpg` 看不出意思。用户说「给本地表情包打标签」时：

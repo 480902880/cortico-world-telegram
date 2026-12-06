@@ -2,7 +2,7 @@
 
 - 探针：`scripts/probe.mts`（`npm run probe`，离线静态段）
 - 环境：Windows / Node 20+ / tsx 4.x
-- 实测时间：2026-11-10（0.44.0 补充验证 `teleproto/network` 传输层与 `messages.GetForumTopics` 参数；0.45.0 补充验证 `Api.InputMessageEntityMentionName`、`utils.getInputUser`、`Api.messages.SetTyping` 的 `topMsgId` + 6 类 `SendMessage*Action` 及 `client.sendFile` 原生 `InputReplyToMessage` 支持；0.46.0 深度核验 `teleproto@1.233.0` 源码的 RPC 错误字段、`signInWithPassword` 签名、`downloadMedia({ thumb })` 回落行为、`Utils.getPeerId` 9 位频道编码与 `MessageReplyHeader.forumTopic` 字段）
+- 实测时间：2026-11-10（0.44.0 补充验证 `teleproto/network` 传输层与 `messages.GetForumTopics` 参数；0.45.0 补充验证 `Api.InputMessageEntityMentionName`、`utils.getInputUser`、`Api.messages.SetTyping` 的 `topMsgId` + 6 类 `SendMessage*Action` 及 `client.sendFile` 原生 `InputReplyToMessage` 支持；0.46.0 核验 `teleproto@1.233.0` 源码的 RPC 错误字段、`signInWithPassword` 签名、`downloadMedia({ thumb })` 回落行为、`Utils.getPeerId` 9 位频道编码与 `MessageReplyHeader.forumTopic` 字段）
 - 被测：`teleproto@1.233.0`、`telegram@2.26.21`（npm 上是 2.26.22 发布的 GramJS，末版）
 
 ## 1. 静态兼容结果（11/11 全通过，两库相同）

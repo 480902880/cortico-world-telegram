@@ -19,8 +19,8 @@
 - **已完成（0.34.0 / 0.41.0）**：D-01 去掉已归档的 `telegram`（GramJS）依赖并删除 `MT_LIB` 双库开关；D-02 一键安装优先复用 Coo 自带 pnpm（`ELECTRON_RUN_AS_NODE`）。
 - **已完成（0.37.0 / 0.44.0）**：R-02 `InstanceLock` 原子创建 + 心跳 + 陈旧回收 + token 校验。
 - **已完成（0.44.0）**：自动跟随系统代理（Windows 注册表 / 本机 PAC / macOS `scutil` / 环境变量），无需开启虚拟网卡 / TUN；接入 `teleproto` 断线重连生命周期钩子；修复超级群识别、SentTracker 跨群撞号、登出/失效原地重登、大文件魔术头读取与多处缓存边界。
-- **已完成（0.44.1 / 0.45.0）**：修复 `.env` 凭据保存与重启回退、Windows 8.3 短路径归属校验；新增模型自适应直听语音/音频（零硬开关）、原生可点击 `@提及` 与 >4096 字自动分段、白名单群未触发静默归档与编辑触发过滤、发送者/反应人名缓存、自身消息 ID 跨重启持久化（`state.json`）、私聊/基础群撤回反查、媒体/相册/贴纸/GIF 全系 `reply_to` + `topic`、动态输入状态以及真实 `ffmpeg` 可用性探测与防工具名幻觉指引。
-- **已完成（0.46.0）**：落地反代 API / 弱模型防错回控制台 **1+2+3+4 方案**（入站就地路由锚点 `inboundRouteHint` + `ENV_PROMPT.md` 顶部渠道铁律 + 10 核心工具精简模式 `compactTools` + 代码级 `outputTap` 漏调工具自动补发 `autoRescueReply`）；修复 `teleproto@1.233.0` 的 4 个致命真实协议缺陷（`error.errorMessage`/`seconds` 分类、2FA `signInWithPassword` 双参、`fetchThumbnail` 无缩略图文档整文件 OOM、登出后原地重登丢失更新监听）；全面加固 `watchSelf` 白名单隔离、自然语言审批否定词与多条待审保护、真实音频 `as_voice`/`song` 校验、原子 Windows `icacls`、目录护栏、JSON 审计脱敏与 CI 跨平台/版本校验。
+- **已完成（0.44.1 / 0.45.0）**：修复 `.env` 凭据保存与重启回退、Windows 8.3 短路径归属校验；新增音频模型语音直听、原生可点击 `@提及` 与 >4096 字自动分段、白名单群未触发静默归档与编辑过滤、发送者/反应人名缓存、自身消息 ID 跨重启持久化（`state.json`）、私聊/基础群撤回反查、媒体/相册/贴纸/GIF 支持 `reply_to` 与 `topic`、动态输入状态以及真实 `ffmpeg` 探测。
+- **已完成（0.46.0）**：新增入站回发提示（`inboundRouteHint`）、10 核心工具精简模式（`compactTools`）、`outputTap` 漏调工具自动补发（`autoRescueReply`）与按能力感知的贴纸/语音自然表达提示；修复 `teleproto@1.233.0` RPC 错误码读取、2FA `signInWithPassword` 双参、`fetchThumbnail` 缩略图下载与登出重登更新丢失；加固 `watchSelf` 白名单隔离、自然语言审批、真实音频校验、原子 Windows `icacls`、目录护栏、审计脱敏与 CI 跨平台校验。
 
 ---
 
@@ -30,8 +30,8 @@
 
 | 项 | 内容 | 决定 |
 |---|---|---|
-| **Q-01** | `lib.ts` 的 `any` 收口 | **不做**（用户决定）：真正的类型边界已经在 `port.ts`，这层只是取库薄壳 |
-| **Q-02** | 拆 `world.ts` / `tools.ts` / `client.ts` | **不做**（用户决定）：单人维护、功能已成型，纯移动代码的价值低于回归风险 |
+| **Q-01** | `lib.ts` 的 `any` 收口 | **不做**：真正的类型边界在 `port.ts`，`lib.ts` 仅做取库薄壳 |
+| **Q-02** | 拆 `world.ts` / `tools.ts` / `client.ts` | **不做**：功能已稳定，单纯拆文件引入回归风险大于收益 |
 
 ---
 

@@ -3,7 +3,7 @@
 > 状态：**历史架构设计文档**（当前已演进并实现至 **v0.46.0**）。
 > 早期检查对象：Coopanion 0.2.19 / Cortico World API v6（2026-11-10 实机）。
 > 现行能力、变更与剩余清单请以根目录 [`README.md`](../README.md)、[`CHANGELOG.md`](../CHANGELOG.md)、[`SECURITY.md`](../SECURITY.md) 及 [`docs/TODO.md`](TODO.md)、[`docs/REMAINING.md`](REMAINING.md) 为准。
-> 关键架构演进：底层 MTProto 库已由 GramJS 统一迁至 `teleproto`（v0.41.0）；支持系统代理动态传输（v0.44.0）；支持模型自适应直听语音/音频、原生 `@提及`、>4096 自动分段、群未触发静默归档与自身消息 ID 跨重启持久化（v0.45.0）；支持反代/弱模型防错回控制台 1+2+3+4 方案（就地路由提示 + 渠道铁律提示词 + 10 工具精简模式 + 代码级 `outputTap` 漏调工具自动补发）并深度加固 `teleproto@1.233.0` 协议兼容与安全边界（v0.46.0）。
+> 关键架构演进：底层 MTProto 库已由 GramJS 迁至 `teleproto`（v0.41.0）；支持系统代理动态传输（v0.44.0）；支持音频模型语音直听、原生 `@提及`、长消息分段、群静默归档与自身消息 ID 持久化（v0.45.0）；支持入站回发提示、10 工具精简模式、`outputTap` 漏调工具自动补发及多项 `teleproto@1.233.0` 协议与安全修复（v0.46.0）。
 
 ---
 
@@ -27,7 +27,7 @@ Coopanion Core：总线 → 主 session（曼城茶座人格/记忆/模型）→
 
 ---
 
-## 1. Coopanion 接口分析（逐条对上你列的 9 项）
+## 1. Coopanion 接口分析
 
 源码位置：`<Coopanion>/resources/app/build/cortico/src/`（打包态带完整 `.ts` 源码，可直接读）。
 

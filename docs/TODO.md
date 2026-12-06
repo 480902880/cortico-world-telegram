@@ -26,9 +26,9 @@ get_installed_stickers · fave_sticker · get_favorite_stickers · search_gifs �
 
 **日常**：pin_message · archive_chat · save_message（进 Saved Messages）· get_folders
 
-**网络与自动化**：**自动跟随系统代理 / 环境变量**（HTTP/HTTPS/SOCKS4/SOCKS5/MTProxy 动态切换，无需虚拟网卡 TUN）·
-**反代/弱模型防错回控制台（1+2+3+4 方案）**（入站唤醒就地路由锚点 `inboundRouteHint` + 渠道铁律提示词 + 10 核心工具精简模式 `compactTools` + 代码级 `outputTap` 漏调工具自动补发 `autoRescueReply`）·
-**模型自适应直听语音/音频**（零硬开关，实时按 `modelFacts.accepts` 附带或跳过并同步 `{{telegram.media}}`）·
+**网络与自动化**：自动跟随系统代理 / 环境变量（HTTP/HTTPS/SOCKS4/SOCKS5/MTProxy，无需 TUN）·
+入站回发提示（`inboundRouteHint`）· 10 核心工具精简模式（`compactTools`）· `outputTap` 漏调工具自动补发（`autoRescueReply`）·
+音频模型语音/音频直听（按 `modelFacts.accepts` 自动附带或跳过）·
 收到图片自动附给模型 · 视频/动态 GIF/动态贴纸/文件仅在存在 ≤2 MB 有效缩略图时附预览帧 ·
 白名单群未触发消息静默归档（`deliver: false`）· 发送者与反应人名缓存 · `ownIds` 跨重启持久化（`state.json`）· 私聊/基础群/超级群撤回反查 ·
 消息合并窗口（按 `(chatId, topicId)` 分桶，受 maxAgeMs 约束）· 发送限流（串行排队，1s/会话、20/分钟）· FloodWait 分级重试 · 断线重连钩子与补课 · 媒体缓存定时清理 ·
