@@ -55,7 +55,7 @@ const SYSTEM_PROXY_CACHE_TTL_MS = 2000;
 const REG_QUERY_TIMEOUT_MS = 2000;
 const PAC_FETCH_TIMEOUT_MS = 1500;
 const PAC_MAX_BYTES = 256 * 1024;
-const TUNNEL_TIMEOUT_SECONDS = 10;
+const TUNNEL_TIMEOUT_SECONDS = 7;
 
 function validPort(raw: string | number | undefined, fallback?: number): number {
   const port = raw === undefined || raw === '' ? fallback : Number(raw);
@@ -121,7 +121,7 @@ export function parseProxyUrl(raw: string | undefined): ProxySpec | null {
     const host = (u.searchParams.get('server') ?? '').trim();
     const secret = (u.searchParams.get('secret') ?? '').trim();
     const port = validPort(u.searchParams.get('port') ?? undefined);
-    if (!host || !secret) throw new Error(`MTProxy 链接缺少 server 或 secret：${s}`);
+    if (!host || !secret) throw new Error('MTProxy 链接缺少 server 或 secret');
     return { kind: 'mtproxy', host: stripBrackets(host), port, secret };
   }
 
@@ -133,7 +133,7 @@ export function parseProxyUrl(raw: string | undefined): ProxySpec | null {
     // searchParams.get 已解码过，只对 username 做安全解码，避免二次解码
     const secret = u.username ? safeDecode(u.username) : (u.searchParams.get('secret') ?? '').trim();
     const port = validPort(extractExplicitPort(rest) ?? (u.port || undefined));
-    if (!host || !secret) throw new Error(`MTProxy 地址缺少主机或 secret：${s}`);
+    if (!host || !secret) throw new Error('MTProxy 地址缺少主机或 secret');
     return { kind: 'mtproxy', host, port, secret };
   }
 
@@ -151,11 +151,11 @@ export function parseProxyUrl(raw: string | undefined): ProxySpec | null {
     const rest = s.slice(schemeMatch[0].length);
     const u = new URL(`http://${rest}`);
     const host = stripBrackets(u.hostname);
-    if (!host) throw new Error(`代理地址缺少主机名：${s}`);
+    if (!host) throw new Error('代理地址缺少主机名');
     const explicitPort = extractExplicitPort(rest);
     const port = validPort(explicitPort ?? (u.port || undefined), DEFAULT_PORT[kind]);
     const spec: Extract<ActiveProxySpec, { kind: 'http' | 'https' | 'socks4' | 'socks5' }> = { kind, host, port };
-    if (u.username) spec.username = safeDecode(u.username);
+    if (u.username || u.password) spec.username = safeDecode(u.username);
     if (u.password) spec.password = safeDecode(u.password);
     return spec;
   }
@@ -168,12 +168,12 @@ export function parseProxyUrl(raw: string | undefined): ProxySpec | null {
     if (host) return { kind: 'http', host, port };
   }
 
-  throw new Error(`无法解析代理地址：${s}（示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080）`);
+  throw new Error('无法解析代理地址（示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080）');
 }
 
-/** 从环境变量读取代理（ALL_PROXY > HTTPS_PROXY > HTTP_PROXY；NO_PROXY 含 `*` 时跳过）。 */
+/** 从环境变量读取代理（ALL_PROXY > HTTPS_PROXY > HTTP_PROXY；NO_PROXY 含 `*` 或显式 `direct` 时返回 null）。 */
 export function detectEnvProxy(env: Record<string, string | undefined> = process.env): ResolvedProxy | null {
-  const noProxy = (env.NO_PROXY ?? env.no_proxy ?? '').trim();
+  const noProxy = (env.NO_PROXY || env.no_proxy || '').trim();
   if (noProxy && noProxy.split(',').some((item) => item.trim() === '*')) return null;
 
   const candidates = [
@@ -188,9 +188,9 @@ export function detectEnvProxy(env: Record<string, string | undefined> = process
     if (!raw?.trim()) continue;
     try {
       const parsed = parseProxyUrl(raw);
-      if (parsed && parsed.kind !== 'direct') {
-        return { spec: parsed, source: 'env' };
-      }
+      if (!parsed) continue;
+      if (parsed.kind === 'direct') return null;
+      return { spec: parsed, source: 'env' };
     } catch {
       // 环境变量格式异常时忽略，继续尝试下一条
     }
@@ -374,12 +374,13 @@ async function querySystemProxyUncached(): Promise<ResolvedProxy | null> {
       if (parsed.autoConfigUrl) {
         try {
           const res = await fetch(parsed.autoConfigUrl, {
+            redirect: 'error',
             signal: AbortSignal.timeout(PAC_FETCH_TIMEOUT_MS),
           });
           if (res.ok) {
             const len = Number(res.headers.get('content-length') ?? 0);
             if (!len || len <= PAC_MAX_BYTES) {
-              const text = (await res.text()).slice(0, PAC_MAX_BYTES);
+              const text = await readBoundedText(res, PAC_MAX_BYTES);
               const pacProxy = parsePacScript(text);
               if (pacProxy) return { spec: pacProxy, source: 'pac' };
             }
@@ -447,13 +448,44 @@ export function formatProxyForLog(resolved: ResolvedProxy | null): string {
   return `${spec.kind}://${host}:${spec.port} (${source})`;
 }
 
+async function readBoundedText(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) return (await res.text()).slice(0, maxBytes);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const take = Math.min(value.byteLength, maxBytes - total);
+      chunks.push(take === value.byteLength ? value : value.subarray(0, take));
+      total += take;
+      if (total >= maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(merged);
+}
+
 function isAutoProxyFallbackable(error: unknown): boolean {
   const name = error instanceof Error ? error.name : '';
   const code = error instanceof Error ? ((error as NodeJS.ErrnoException).code ?? '') : '';
   const msg = error instanceof Error ? error.message : String(error);
+  // 代理鉴权失败不静默绕过直连，避免配置错误时意外暴露本机 IP
+  if (/407|rejected the credentials/i.test(msg)) return false;
   return (
     name === 'ProxyRejectedError'
-    || /ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ProxyRejected|refused CONNECT|rejected the credentials/i.test(`${code} ${msg}`)
+    || /ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ProxyRejected|refused CONNECT/i.test(`${code} ${msg}`)
   );
 }
 
@@ -525,9 +557,8 @@ export function buildAutoProxyTransport(net: NetworkExports, opts: AutoProxyTran
           try {
             return await openViaSpec(resolved.spec, port, ip);
           } catch (error) {
-            // 自动探测到的代理不可达或拒绝 CONNECT（避免 ProxyRejectedError 杀掉 teleproto 自动重连循环）时，
-            // 退回直连；显式配置的代理绝不静默绕过。
-            if (resolved.source !== 'config' && isAutoProxyFallbackable(error)) {
+            // 仅操作系统自动探测（system / pac）不可达时退回直连；显式配置（config）和环境变量（env）绝不静默绕过。
+            if ((resolved.source === 'system' || resolved.source === 'pac') && isAutoProxyFallbackable(error)) {
               const reason = error instanceof Error ? error.message : String(error);
               opts.log?.warn('自动检测到的代理不可用，尝试直连', { route: label, reason });
               return undefined;

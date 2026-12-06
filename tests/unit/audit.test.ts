@@ -48,6 +48,13 @@ try {
     ok('13 位时间戳不被误打码', redactAudit('ts=1760000000000').includes('1760000000000'), redactAudit('ts=1760000000000'));
     ok('普通文字不动', redactAudit('给张三发了首歌').includes('给张三发了首歌'));
     eq('键值对形式', redactAudit('api_hash=abcdef'), 'api_hash=[redacted]');
+    // 0.46.0 回归：JSON 序列化键值、带分隔符手机号与 Bot Token 全部脱敏
+    const jsonArgs = JSON.stringify({ password: 'mySecretPassword', phone: '+86 138-0013-8000', us: '+1 555-123-4567', bot: '123456789:AAHxyz1234567890abcdefghij123456789' });
+    const redactedJson = redactAudit(jsonArgs);
+    ok('JSON password 被脱敏', !redactedJson.includes('mySecretPassword'), redactedJson);
+    ok('带短横线的国内号被脱敏', !redactedJson.includes('138-0013-8000'), redactedJson);
+    ok('国际 10 位手机号被脱敏', !redactedJson.includes('555-123-4567'), redactedJson);
+    ok('Telegram Bot Token 被脱敏', !redactedJson.includes('AAHxyz'), redactedJson);
   }
 
   console.log('\n# 截断');

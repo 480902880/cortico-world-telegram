@@ -14,6 +14,13 @@ import { dirname, isAbsolute, parse, resolve, sep } from 'node:path';
 
 export type DirCheck = { ok: true; path: string } | { ok: false; reason: string };
 
+function stripWinExtendedPrefix(p: string): string {
+  if (process.platform !== 'win32') return p;
+  if (p.startsWith('\\\\?\\UNC\\')) return `\\\\${p.slice(8)}`;
+  if (p.startsWith('\\\\?\\')) return p.slice(4);
+  return p;
+}
+
 function norm(value: string): string {
   let target = resolve(value);
   try {
@@ -22,8 +29,12 @@ function norm(value: string): string {
   } catch {
     // 路径不存在时退回 resolve
   }
-  const unified = target.replace(/[\\/]+$/, '');
+  const unified = stripWinExtendedPrefix(target).replace(/[\\/]+$/, '');
   return process.platform === 'win32' ? unified.toLowerCase() : unified;
+}
+
+function isUncPath(value: string): boolean {
+  return /^(\\\\|\/\/)/.test(value) || /^\\\\\?\\unc\\/i.test(value);
 }
 
 /** 系统目录清单（存在才比较，避免在别的平台上乱拦）。 */
@@ -40,16 +51,28 @@ function systemRoots(): string[] {
     .map(norm);
 }
 
-/** 用户主目录（`C:\Users\xxx` / `/home/xxx`）——允许它的子目录，不允许它本身。 */
+/** 用户主目录及其父目录（如 `C:\Users\xxx`、`C:\Users`、`/home/xxx`、`/home`、`/Users`、`/root`）。 */
 function homeRoots(): string[] {
+  const out = new Set<string>();
   const home = process.env.USERPROFILE || process.env.HOME;
-  return home && isAbsolute(home) ? [norm(home)] : [];
+  if (home && isAbsolute(home)) {
+    out.add(norm(home));
+    const parent = dirname(resolve(home));
+    if (parent && parent !== resolve(home) && norm(parent) !== norm(parse(parent).root)) {
+      out.add(norm(parent));
+    }
+  }
+  for (const extra of process.platform === 'win32' ? [] : ['/home', '/Users', '/root']) {
+    if (existsSync(extra)) out.add(norm(extra));
+  }
+  return [...out];
 }
 
 /**
  * 校验一个资源目录能不能用。
  *
- * 拒绝：盘符根（`C:\`）、UNC 共享根、系统目录及其子目录、用户主目录本身。
+ * 拒绝：盘符根（`C:\`）、跨盘符联接到根、UNC 共享根或管理共享（`\\host\C$`）、
+ * 系统目录及其子目录、用户主目录及其父目录（`C:\Users` / `/home`）。
  * 允许：普通子目录（例如 `D:\media\output`）。
  */
 export function checkResourceDir(raw: string): DirCheck {
@@ -57,15 +80,18 @@ export function checkResourceDir(raw: string): DirCheck {
   if (!value) return { ok: false, reason: '路径为空' };
   if (!isAbsolute(value)) return { ok: false, reason: '要填绝对路径（例如 D:\\output）' };
 
+  // UNC 共享根或管理共享（\\server、\\server\share、\\localhost\C$、//server/share）
+  if (isUncPath(value)) {
+    const cleaned = value.replace(/^\\\\\?\\unc\\/i, '').replace(/^[\\/]+/, '');
+    const parts = cleaned.split(/[\\/]/).filter(Boolean);
+    if (parts.length <= 2) return { ok: false, reason: '这是网络共享的根目录，太宽了' };
+    if (parts.some((p) => p.endsWith('$'))) return { ok: false, reason: '不能使用 Windows 管理共享路径（如 C$）' };
+  }
+
   const parsed = parse(value);
   // `C:\` 或 `/` 这种本身就是根的
   if (norm(value) === norm(parsed.root)) {
     return { ok: false, reason: '这是盘符根目录，太宽了；请填具体的子目录' };
-  }
-  // UNC：`\\server\share` 的根
-  if (value.startsWith('\\\\')) {
-    const parts = value.replace(/^\\\\/, '').split(/[\\/]/).filter(Boolean);
-    if (parts.length < 2) return { ok: false, reason: '这是网络共享的根目录，太宽了' };
   }
 
   if (!existsSync(value)) return { ok: false, reason: '这个路径不存在' };
@@ -75,7 +101,26 @@ export function checkResourceDir(raw: string): DirCheck {
     return { ok: false, reason: '这个路径读不了（权限不足？）' };
   }
 
-  const target = norm(value);
+  // 解析规范真实路径，防止跨盘符软链/联接绕过盘符根或系统目录校验
+  let canonical = resolve(value);
+  try {
+    canonical = stripWinExtendedPrefix(realpathSync.native(canonical));
+  } catch {
+    // 回落到 resolve
+  }
+  if (isUncPath(canonical)) {
+    const cleaned = canonical.replace(/^[\\/]+/, '');
+    const parts = cleaned.split(/[\\/]/).filter(Boolean);
+    if (parts.length <= 2 || parts.some((p) => p.endsWith('$'))) {
+      return { ok: false, reason: '这是受限的网络共享路径，太宽了' };
+    }
+  }
+  const canonicalParsed = parse(canonical);
+  if (norm(canonical) === norm(canonicalParsed.root)) {
+    return { ok: false, reason: '这是盘符根目录（或指向根目录的链接），太宽了；请填具体的子目录' };
+  }
+
+  const target = norm(canonical);
   for (const root of systemRoots()) {
     if (target === root || target.startsWith(`${root}${sep}`)) {
       return { ok: false, reason: '系统目录不能当资源目录' };
@@ -84,7 +129,7 @@ export function checkResourceDir(raw: string): DirCheck {
   for (const home of homeRoots()) {
     if (target === home) return { ok: false, reason: '用户主目录本身太宽，请选它下面的具体文件夹' };
   }
-  return { ok: true, path: resolve(value) };
+  return { ok: true, path: canonical };
 }
 
 /** 目录里文件特别多时给一句提醒（不拦，只提醒；限制扫描深度与目录数，不阻塞主线程）。 */

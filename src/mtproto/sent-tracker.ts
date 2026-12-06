@@ -43,6 +43,7 @@ export interface Verdict {
 interface PendingSend {
   chatId: number;
   at: number;
+  prevLastSendAt?: number;
 }
 
 interface Held {
@@ -72,19 +73,39 @@ export class SentTracker {
 
   /** 发送前调用（**必须在 invoke 之前**）。 */
   registerSend(randomId: bigint, chatId: number, now = Date.now()): void {
-    this.pending.set(randomId.toString(), { chatId, at: now });
+    const prevLastSendAt = this.lastSendAt.get(chatId);
+    this.pending.set(randomId.toString(), { chatId, at: now, ...(prevLastSendAt !== undefined ? { prevLastSendAt } : {}) });
     this.lastSendAt.set(chatId, now);
   }
 
-  /** 发送 RPC 失败时回滚预登记，避免随后 60s 内 Desktop/手机发的消息被误判为我方。 */
+  /** 发送 RPC 失败时回滚预登记，恢复之前的 lastSendAt（不误抹掉更早成功的发送时间戳）。 */
   cancelSend(randomId: bigint): void {
     const key = randomId.toString();
     const job = this.pending.get(key);
     if (!job) return;
     this.pending.delete(key);
     if (this.lastSendAt.get(job.chatId) === job.at) {
-      this.lastSendAt.delete(job.chatId);
+      if (job.prevLastSendAt !== undefined) this.lastSendAt.set(job.chatId, job.prevLastSendAt);
+      else this.lastSendAt.delete(job.chatId);
     }
+  }
+
+  /**
+   * 已知 (randomId, chatId, messageId) 完成一次发送：清理 pending 并只按精确 `${chatId}:${messageId}` 记账，
+   * 绝不写入跨群通配 `*:${messageId}`（避免 updateMessageID 先到达删掉 pending 后二次调用污染 sentIds）。
+   */
+  completeSend(randomId: bigint, chatId: number, messageId: number, now = Date.now()): number | null {
+    this.pending.delete(randomId.toString());
+    if (messageId <= 0) return null;
+    this.recordSentId(chatId, messageId, now);
+    for (const [token, h] of this.held) {
+      if (h.input.messageId === messageId && h.input.chatId === chatId) {
+        this.held.delete(token);
+        this.tokens.set(token, 'ours');
+        return messageId;
+      }
+    }
+    return null;
   }
 
   /** 已知发送成功拿到 (chatId, messageId) 时补记，覆盖不走 updateMessageID 的发送路径（如相册）。 */

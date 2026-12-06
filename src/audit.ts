@@ -20,7 +20,7 @@ export interface AuditEntry {
   /** done / denied / pending / failed。 */
   result: string;
   /** 目标会话 id（有就记）。 */
-  chatId?: number;
+  chatId?: number | string;
   /** 参数摘要（已脱敏、已截断）。 */
   args?: string;
   /** 回执摘要（已脱敏、已截断）。 */
@@ -35,13 +35,16 @@ export interface AuditOptions {
 }
 
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
+  // Telegram Bot Token（如 123456789:AAH...）
+  [/\b\d{6,15}:[A-Za-z0-9_-]{30,}\b/g, '[redacted-token]'],
   // 形似 session 串（很长、base64 风格）与 api_hash（32 位十六进制）
   [/\b[A-Za-z0-9+/=_-]{40,}\b/g, '[redacted-session]'],
   [/\b[a-f0-9]{32}\b/gi, '[redacted-hash]'],
-  // 手机号（+86 138… / 独立 11 位数字；加前边界避免误伤 -100… 超级群 ID 和 13 位时间戳）
-  [/(?<![\d-])(?:\+\d{1,3}[\s-]?)?\d{11}\b/g, '[redacted-phone]'],
-  // 明确的键值对
-  [/(api_hash|apiHash|session|password)\s*[=:]\s*\S+/gi, '$1=[redacted]'],
+  // 手机号：国际区号（+86 138-0013-8000 / +1 5551234567）或独立 11 位数字；加前边界避免误伤 -100… 超级群 ID 和 13 位时间戳
+  [/(?<![\d-])\+\d{1,3}[\s-]?\d{2,4}(?:[\s-]?\d{3,4}){2,3}\b/g, '[redacted-phone]'],
+  [/(?<![\d-])\d{11}\b/g, '[redacted-phone]'],
+  // 明确的键值对（兼容纯文本 k=v 与 JSON 序列化 "password":"..."）
+  [/("?(?:api_hash|apiHash|api_key|apiKey|session|password|secret|token|phone|authorization)"?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,}]+)/gi, '$1[redacted]'],
 ];
 
 /** 脱敏：把看起来像密钥/手机号的东西换掉。 */

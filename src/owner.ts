@@ -22,6 +22,10 @@ export class NotifyGate {
     const key = text.replace(/\s+/g, ' ').trim().slice(0, 200).toLowerCase();
     if (!key) return { ok: false, reason: '内容为空' };
 
+    for (const [k, at] of this.lastByHash) {
+      if (now - at >= this.dedupeMs) this.lastByHash.delete(k);
+    }
+
     const last = this.lastByHash.get(key);
     if (last !== undefined && now - last < this.dedupeMs) {
       return { ok: false, reason: '同样的内容刚发过，先不重复' };
@@ -35,6 +39,11 @@ export class NotifyGate {
 
     this.sent.push(now);
     this.lastByHash.set(key, now);
+    while (this.lastByHash.size > 500) {
+      const oldest = this.lastByHash.keys().next().value;
+      if (oldest === undefined) break;
+      this.lastByHash.delete(oldest);
+    }
     return { ok: true };
   }
 

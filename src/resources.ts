@@ -10,7 +10,7 @@
  *     再用 `telegram_send_media` 发出去。
  */
 
-import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 
 export type ResourceKind = 'voice' | 'song' | 'image' | 'video' | 'file' | 'sticker' | 'download';
@@ -138,7 +138,10 @@ export function realPathPrefix(path: string): string {
   const combined = real !== null
     ? (tail.length ? join(real, ...tail.reverse()) : real)
     : abs;
-  return process.platform === 'win32' ? combined.toLowerCase() : combined;
+  const cleaned = process.platform === 'win32' && combined.startsWith('\\\\?\\')
+    ? (combined.startsWith('\\\\?\\UNC\\') ? `\\\\${combined.slice(8)}` : combined.slice(4))
+    : combined;
+  return process.platform === 'win32' ? cleaned.toLowerCase() : cleaned;
 }
 
 export function isPathInside(target: string, root: string): boolean {
@@ -154,11 +157,19 @@ const isInside = isPathInside;
 const DENY_BASENAMES = new Set([
   '.env',
   'session.txt', 'state.json', 'instance.lock', 'resources.json', 'sticker-tags.json',
-  'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa', 'credentials.json', 'config.json', '.npmrc', '.netrc',
+  'audit.jsonl', 'audit.jsonl.1',
+  'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa',
+  'credentials.json', 'config.json', 'auth.json', 'token.json',
+  '.npmrc', '.netrc', '.git-credentials', '.pgpass',
 ]);
 
-/** 密钥类扩展名。 */
-const DENY_EXTS = new Set(['.pem', '.key', '.pfx', '.p12', '.kdbx', '.ppk', '.keystore']);
+/** 密钥/数据库类扩展名。 */
+const DENY_EXTS = new Set(['.pem', '.key', '.pfx', '.p12', '.p8', '.kdbx', '.ppk', '.keystore', '.jks', '.sqlite', '.db']);
+
+export function isDeniedSecretName(filePath: string): boolean {
+  const name = basename(filePath).toLowerCase();
+  return name === '.env' || name.startsWith('.env.') || DENY_BASENAMES.has(name) || DENY_EXTS.has(extname(name));
+}
 
 export interface SendPathPolicy {
   /** 允许的根目录；null 表示不限路径（仅主人，M2 才接）。 */
@@ -200,12 +211,12 @@ export function resolveForSend(
   let real: string;
   try {
     real = realpathSync.native(candidate);
+    if (!statSync(real).isFile()) return { ok: false, error: '目标不是普通文件' };
   } catch {
     return { ok: false, error: '文件不存在' };
   }
 
-  const name = basename(real).toLowerCase();
-  if (name === '.env' || name.startsWith('.env.') || DENY_BASENAMES.has(name) || DENY_EXTS.has(extname(name))) {
+  if (isDeniedSecretName(real)) {
     return { ok: false, error: '该文件禁止发送' };
   }
   for (const dir of policy.denyDirs) {
@@ -290,6 +301,7 @@ export function scanRecent(dir: string, limit = 30): ResourceFile[] {
   }
   for (const entry of entries) {
     if (!entry.isFile()) continue;
+    if (isDeniedSecretName(entry.name)) continue;
     const full = join(dir, entry.name);
     try {
       const st = statSync(full);
@@ -352,7 +364,14 @@ export class ResourceIndex {
   private save(): void {
     try {
       mkdirSync(join(this.file, '..'), { recursive: true });
-      writeFileSync(this.file, JSON.stringify({ version: 1, items: this.items }, null, 2), 'utf8');
+      const tmp = `${this.file}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ version: 1, items: this.items }, null, 2), { encoding: 'utf8', mode: 0o600 });
+      try {
+        chmodSync(tmp, 0o600);
+      } catch {
+        // Windows 上 chmod 只影响只读位
+      }
+      renameSync(tmp, this.file);
     } catch {
       // 落盘失败不影响内存索引
     }

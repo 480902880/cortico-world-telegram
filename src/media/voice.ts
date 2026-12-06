@@ -7,13 +7,37 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, statSync, unlinkSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readSync, statSync, unlinkSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
 
 const ALREADY_OGG = /\.(ogg|opus)$/i;
+export const AUDIO_EXT_RE = /\.(ogg|oga|opus|wav|mp3|m4a|flac|aac|wma|weba|amr)$/i;
+
+/** 读取文件前 4 字节校验是否为真实 Ogg 容器（`OggS`），防止非音频文件改后缀为 `.ogg` 绕过校验。 */
+export function hasOggMagic(filePath: string): boolean {
+  try {
+    const fd = openSync(filePath, 'r');
+    const buf = Buffer.alloc(4);
+    try {
+      const n = readSync(fd, buf, 0, 4, 0);
+      return n === 4 && buf[0] === 0x4f && buf[1] === 0x67 && buf[2] === 0x67 && buf[3] === 0x53;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/** 音频文件判定（用于语音条/唱歌策略放行，避免把文档/压缩包伪装成语音或唱歌外发）。 */
+export function isAudioFilePath(filePath: string): boolean {
+  if (!AUDIO_EXT_RE.test(filePath)) return false;
+  if (ALREADY_OGG.test(filePath)) return hasOggMagic(filePath);
+  return true;
+}
 
 export interface VoiceConvertResult {
   /** 可以直接发送的文件路径。 */
@@ -64,7 +88,12 @@ export async function ffmpegAvailable(ffmpegPath = 'ffmpeg'): Promise<boolean> {
  */
 export async function ensureVoiceOgg(inputPath: string, opts: VoiceConvertOptions = {}): Promise<VoiceConvertResult> {
   if (!existsSync(inputPath)) throw new Error(`文件不存在：${inputPath}`);
-  if (ALREADY_OGG.test(inputPath)) return { path: inputPath, converted: false };
+  if (ALREADY_OGG.test(inputPath)) {
+    if (!hasOggMagic(inputPath)) {
+      throw new Error('该 .ogg/.opus 文件不是有效的 Ogg 音频容器，已拒绝当作语音条发送');
+    }
+    return { path: inputPath, converted: false };
+  }
 
   const ffmpegPath = opts.ffmpegPath?.trim() || 'ffmpeg';
   if (!(await ffmpegAvailable(ffmpegPath))) throw new FfmpegMissingError();

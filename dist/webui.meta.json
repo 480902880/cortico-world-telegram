@@ -1,7 +1,7 @@
 {
-  "sourceHash": "a7098abc7045310e2a5b05a3f7002ce4",
-  "builtAt": "2026-12-05T11:50:02.689Z",
+  "sourceHash": "2ba91a46ce8a6674e5d582d9d43d792f",
+  "builtAt": "2026-12-06T09:19:04.799Z",
   "inputs": 3,
   "out": "dist/webui.js",
-  "outSize": 28696
+  "outSize": 28984
 }

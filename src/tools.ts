@@ -188,7 +188,7 @@ const READ_DECL: Omit<ToolDef, 'handler'> = {
   parameters: {
     type: 'object',
     properties: {
-      chat: { type: 'string', description: 'Numeric chat id.' },
+      chat: { type: 'string', description: 'Chat id, @username, t.me link or name.' },
       limit: { type: 'integer', minimum: 1, maximum: 100, description: 'How many messages (default 30).' },
       before_id: { type: 'integer', description: 'Only messages older than this message id.' },
       topic: { type: 'integer', description: 'Read this forum topic only (topic id = its top message id).' },
@@ -332,7 +332,7 @@ const EDIT_DECL: Omit<ToolDef, 'handler'> = {
 const DELETE_DECL: Omit<ToolDef, 'handler'> = {
   name: 'telegram_delete_message',
   description:
-    'Delete one or more messages. Needs user approval by default (!ok CODE in Telegram). '
+    'Delete one or more messages (subject to guard.deleteRevoke policy: auto / ask / deny). '
     + '`revoke` also deletes for the other side (only works on your own messages).',
   tags: ['act'],
   parameters: {
@@ -350,7 +350,7 @@ const DELETE_DECL: Omit<ToolDef, 'handler'> = {
 const FORWARD_DECL: Omit<ToolDef, 'handler'> = {
   name: 'telegram_forward_messages',
   description:
-    'Forward messages from one chat to another. Forwarding outside the allow list needs user approval. '
+    'Forward messages between allowlisted chats. Both source and destination chats must be on the allow list. '
     + 'Channels with protected content cannot be forwarded.',
   tags: ['act'],
   parameters: {
@@ -474,8 +474,8 @@ const SEND_STICKER_DECL: Omit<ToolDef, 'handler'> = {
   name: 'telegram_send_sticker',
   description:
     'Send one sticker as this account. Two sources: (a) a Telegram pack — give short_name plus index or '
-    + 'emoji; (b) a local file — give local_path (png/webp/tgs/webm inside the configured 表情包目录). '
-    + 'Both are sent as real stickers, not as photos or files.',
+    + 'emoji; (b) a local file — give local_path (filename or path inside the configured 表情包目录: '
+    + 'png/webp/tgs/webm send as stickers, gif as animation, jpg as photo).',
   tags: ['speak'],
   parameters: {
     type: 'object',
@@ -792,7 +792,7 @@ const CLEANUP_DECL: Omit<ToolDef, 'handler'> = {
   parameters: {
     type: 'object',
     properties: {
-      hours: { type: 'integer', minimum: 0, maximum: 8760, description: 'Delete files older than N hours.' },
+      hours: { type: 'integer', minimum: 1, maximum: 8760, description: 'Delete files older than N hours (positive integer; use all=true to clear everything).' },
       all: { type: 'boolean', description: 'Delete everything in the media cache.' },
     },
     additionalProperties: false,
@@ -957,6 +957,28 @@ export const TELEGRAM_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   REGISTER_LOCAL_DECL,
 ];
 
+/**
+ * 精简工具模式（compactTools=true）下向模型暴露的核心 10 个日常工具。
+ * 专治反代 API / 劣质中转站 / 弱模型在 47 个工具 schema 压力下退化为控制台纯文本回复。
+ */
+export const COMPACT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'telegram_status',
+  'telegram_list_chats',
+  'telegram_search_chats',
+  'telegram_read_messages',
+  'telegram_send_message',
+  'telegram_download_media',
+  'telegram_send_media',
+  'telegram_find_local_media',
+  'telegram_send_sticker',
+  'telegram_list_stickers',
+]);
+
+/** 按 compactTools 配置筛选实际暴露给模型的工具列表（保持 describe.json 全量声明不变）。 */
+export function selectActiveTools<T extends { name: string }>(all: readonly T[], compact: boolean): T[] {
+  return compact ? all.filter((tool) => COMPACT_TOOL_NAMES.has(tool.name)) : [...all];
+}
+
 function fail(text: string): ToolOutcome {
   const clean = text.replace(/^\[failed\]\s*/i, '');
   return { text: `[failed] ${clean}`, failed: true };
@@ -987,12 +1009,24 @@ function chatLabel(chat: ChatRef): string {
   return chat.kind === 'user' ? `私聊 ${chat.id}` : `${chat.kind === 'channel' ? '频道' : '群'} ${chat.id}`;
 }
 
+function formatMsgTime(unixSec: number): string {
+  if (!Number.isFinite(unixSec) || unixSec <= 0) return '';
+  const d = new Date(unixSec * 1000);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
 function renderLine(m: Msg): string {
   const who = m.senderName ?? (m.senderId ? String(m.senderId) : '未知');
+  const time = formatMsgTime(m.date);
+  const timePart = time ? ` [${time}]` : '';
   const media = m.media ? ` [${m.media.kind}${m.media.fileName ? ` ${m.media.fileName}` : ''}]` : '';
   const reply = m.replyToId ? ` (回复 #${m.replyToId})` : '';
   const topic = m.topicId ? ` (话题 #${m.topicId})` : '';
-  return `#${m.id} ${who}: ${m.text}${media}${reply}${topic}`;
+  return `#${m.id}${timePart} ${who}: ${m.text}${media}${reply}${topic}`;
 }
 
 export function createTools(deps: ToolDeps): ToolDef[] {
@@ -1677,15 +1711,18 @@ export function createTools(deps: ToolDeps): ToolDef[] {
     {
       ...ALBUM_DECL,
       handler: async (args) => {
+        const paths = parsePaths(args.file_paths);
+        if (paths.length < 2) return fail('相册至少要有两个文件（单张请用 telegram_send_media）');
+        if (paths.length > 10) return fail('Telegram 相册最多 10 个文件');
         const resolved = await deps.resolveChat(args.to);
         if (!resolved.ok) return fail(resolved.error);
         const caption = typeof args.caption === 'string' ? args.caption : undefined;
         const replyTo = Number(args.reply_to);
         const topic = Number(args.topic);
         try {
-          const out = await deps.sendAlbum(resolved.chat, parsePaths(args.file_paths), caption, {
-            ...(Number.isFinite(replyTo) && replyTo > 0 ? { replyToId: replyTo } : {}),
-            ...(Number.isFinite(topic) && topic > 0 ? { topicId: topic } : {}),
+          const out = await deps.sendAlbum(resolved.chat, paths, caption, {
+            ...(Number.isFinite(replyTo) && replyTo > 0 ? { replyToId: Math.floor(replyTo) } : {}),
+            ...(Number.isFinite(topic) && topic > 0 ? { topicId: Math.floor(topic) } : {}),
           });
           if (out.kind === 'pending') return out.message;
           if (out.kind === 'denied') return fail(out.message);
@@ -1926,7 +1963,7 @@ const AUDIT_SKIP_TAGS = new Set(['read', 'snapshot']);
  * 包一层审计：记录"哪个工具、结果如何、参数摘要"。
  * 只读工具跳过——真正需要复盘的是「谁让它做了什么」。
  */
-export function withAudit(defs: ToolDef[], audit?: (entry: { tool: string; result: string; args?: string; outcome?: string }) => void): ToolDef[] {
+export function withAudit(defs: ToolDef[], audit?: (entry: { tool: string; result: string; chatId?: string; args?: string; outcome?: string }) => void): ToolDef[] {
   if (!audit) return defs;
   return defs.map((def) => {
     const skip = (def.tags ?? []).some((tag) => AUDIT_SKIP_TAGS.has(tag));
@@ -1950,16 +1987,22 @@ export function withAudit(defs: ToolDef[], audit?: (entry: { tool: string; resul
               ? (threwError instanceof Error ? threwError.message : String(threwError))
               : (typeof result === 'string' ? result : (result.text ?? ''));
             const failed = threw || (typeof result !== 'string' && result.failed === true);
-            const status = failed
-              ? 'failed'
+            const stripped = text.replace(/^\[failed\]\s*/i, '');
+            const status = stripped.startsWith('[denied]')
+              ? 'denied'
               : text.startsWith('[needs approval]')
                 ? 'pending'
-                : text.startsWith('[denied]')
-                  ? 'denied'
+                : failed
+                  ? 'failed'
                   : 'done';
+            const chatRaw = args?.to ?? args?.chat ?? args?.to_chat ?? args?.from_chat ?? args?.user;
+            const chatId = chatRaw !== undefined && chatRaw !== null && String(chatRaw).trim()
+              ? String(chatRaw).trim()
+              : undefined;
             audit({
               tool: def.name,
               result: status,
+              ...(chatId ? { chatId } : {}),
               ...(args && Object.keys(args).length ? { args: JSON.stringify(args) } : {}),
               ...(text ? { outcome: String(text) } : {}),
             });
@@ -1980,10 +2023,10 @@ export function parsePaths(raw: unknown): string[] {
     .filter(Boolean);
 }
 
-/** `"12,13"` / `"12 13"` / `[12,13]` → 数字数组。 */
+/** `"12,13"` / `"12 13"` / `[12,13]` → 正整数数组。 */
 export function parseIds(raw: unknown): number[] {
   const values = Array.isArray(raw) ? raw : String(raw ?? '').split(/[,\s;]+/);
   return values
     .map((value) => Number(String(value).replace(/^#/, '').trim()))
-    .filter((id) => Number.isFinite(id) && id > 0);
+    .filter((id) => Number.isInteger(id) && id > 0);
 }

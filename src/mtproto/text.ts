@@ -22,7 +22,7 @@ export interface ParsedTelegramText {
   mentions: MentionSpan[];
 }
 
-const MENTION_LINK_RE = /\[([^\]\r\n]+)\]\(tg:\/\/user\?id=(\d+)\)/g;
+const MENTION_LINK_RE = /\[([^\[\]\r\n]+)\]\(tg:\/\/user\?id=(\d+)\)/g;
 
 /**
  * 解析 `[名字](tg://user?id=123456)` 提及语法。
@@ -36,7 +36,8 @@ export function parseMentionLinks(input: string): ParsedTelegramText {
   for (const match of input.matchAll(MENTION_LINK_RE)) {
     const idx = match.index ?? 0;
     const raw = match[0];
-    const display = match[1] ?? '';
+    const displayRaw = match[1] ?? '';
+    const display = displayRaw.trim();
     const idRaw = match[2] ?? '';
     const userId = Number(idRaw);
 
@@ -48,9 +49,13 @@ export function parseMentionLinks(input: string): ParsedTelegramText {
       continue;
     }
 
+    const leadWs = displayRaw.slice(0, displayRaw.length - displayRaw.trimStart().length);
+    const trailWs = displayRaw.slice(displayRaw.trimEnd().length);
+    out += leadWs;
     const offset = out.length;
     out += display;
     mentions.push({ offset, length: display.length, userId });
+    out += trailWs;
   }
 
   out += input.slice(lastIndex);
@@ -78,10 +83,10 @@ function clampSurrogateBoundary(text: string, pos: number, minPos: number): numb
 function pickSplitPoint(text: string, start: number, hardEnd: number): number {
   const minNice = start + Math.floor((hardEnd - start) * 0.4);
 
-  const para = text.lastIndexOf('\n\n', hardEnd);
+  const para = hardEnd >= start + 2 ? text.lastIndexOf('\n\n', hardEnd - 2) : -1;
   if (para >= minNice) return para + 2;
 
-  const line = text.lastIndexOf('\n', hardEnd);
+  const line = hardEnd >= start + 1 ? text.lastIndexOf('\n', hardEnd - 1) : -1;
   if (line >= minNice) return line + 1;
 
   // 句末标点（中英文）

@@ -3,7 +3,9 @@
  * 跑法：npx tsx tests/unit/errors.test.ts
  */
 
-import { PEER_FLOOD_PAUSE_MS, classifyFatal, peerFloodAllows } from '../../src/mtproto/errors.ts';
+import { PEER_FLOOD_PAUSE_MS, classifyFatal, extractRpcErrorText, peerFloodAllows } from '../../src/mtproto/errors.ts';
+import { floodWaitSeconds } from '../../src/mtproto/ratelimit.ts';
+import { classifyAuthError, maskPhone } from '../../src/mtproto/auth.ts';
 
 let passed = 0;
 let failed = 0;
@@ -70,6 +72,34 @@ console.log('\n# 非致命错误交给重试逻辑');
   eq('普通网络错误不算致命', classifyFatal('ECONNRESET'), null);
   eq('空串', classifyFatal(''), null);
   eq('小写也能认', classifyFatal('session_revoked')?.kind, 'revoked');
+  eq('PHONE_NUMBER_INVALID 不再误判为致命封号', classifyFatal('PHONE_NUMBER_INVALID'), null);
+}
+
+console.log('\n# 0.46.0：teleproto 真实错误对象（errorMessage / seconds）与 7-8 位手机号掩码');
+{
+  const revokedErr = Object.assign(new Error('The session was revoked by the user.'), {
+    errorMessage: 'SESSION_REVOKED',
+  });
+  eq('teleproto SessionRevokedError 靠 errorMessage 命中', classifyFatal(revokedErr)?.kind, 'revoked');
+  ok('extractRpcErrorText 拼接 errorMessage 与 message', extractRpcErrorText(revokedErr).includes('SESSION_REVOKED'));
+
+  const pwdErr = Object.assign(new Error('2FA is enabled, use a password to login.'), {
+    errorMessage: 'SESSION_PASSWORD_NEEDED',
+  });
+  eq('teleproto SessionPasswordNeededError 命中 password-needed', classifyAuthError(pwdErr).kind, 'password-needed');
+
+  const floodErr = Object.assign(new Error('Please wait 37 seconds before repeating the action.'), {
+    errorMessage: 'FLOOD_WAIT_37',
+    seconds: 37,
+    name: 'FloodWaitError',
+  });
+  eq('teleproto FloodWaitError 提取 seconds=37', floodWaitSeconds(floodErr), 37);
+  eq('classifyAuthError 识别 FloodWaitError', classifyAuthError(floodErr).retryAfterSec, 37);
+
+  const m7 = maskPhone('+8612345');
+  const m8 = maskPhone('+12345678');
+  ok('7 位手机号含星号不泄露原文', m7.includes('*') && !m7.includes('8612345'), m7);
+  ok('8 位手机号含星号不泄露原文', m8.includes('*') && !m8.includes('12345678'), m8);
 }
 
 console.log('\n# 罚站期间能否发消息');

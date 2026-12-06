@@ -134,6 +134,12 @@ console.log('\n# 主人用大白话回复');
   eq('「出发」→ 普通聊天', classifyOwnerReply('出发'), null);
   eq('「book」→ 不误命中 ok', classifyOwnerReply('book'), null);
   eq('「know」→ 不误命中 no', classifyOwnerReply('know'), null);
+  // 0.46.0 回归：英文否定与中文反问/否定绝不误判为 allow
+  for (const neg of ['not ok', 'not sure', 'not fine', "don't", 'ok but wait', '不太可以', '发给他个屁', '暂不', '才不']) {
+    eq(`「${neg}」→ deny`, classifyOwnerReply(neg), 'deny');
+  }
+  eq('「可以不」→ 问句不误批', classifyOwnerReply('可以不'), null);
+  eq('!ok 带多余文本被锚定拒绝', parseApprovalCommand('!ok ABCD extra'), null);
 }
 
 console.log(`\n结果：${passed} 通过 / ${failed} 失败`);

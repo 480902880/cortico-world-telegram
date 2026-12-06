@@ -1,5 +1,47 @@
 # CHANGELOG
 
+## 0.46.0 — 反代/中转站渠道路由加固与代码级硬兜底（1+2+3+4 方案）+ 深度安全与 `teleproto` 兼容全面修复
+
+### 反代 API / 弱模型防错回控制台（1+2+3 软引导 + 4 代码级硬兜底）
+- **方案 1 — 入站唤醒事件就地加「路由锚点」（`inboundRouteHint`，默认开、热生效）**：所有会唤醒模型的入站 TG 事件（私聊/群/频道单条与合并批、表情反应、消息编辑唤醒）末尾自动附带一行紧贴消息的路由提示，明确告知直接打字只会出现在 Coopanion 控制台、对方看不到，并直接给出 `telegram_send_message(to="<chatId>"[, topic=<topicId>])` 与「发完直接结束、不要在控制台复述」的提醒；静默归档与自身记录不加，零上下文污染。
+- **方案 2 — 系统提示词顶部写死「渠道隔离铁律」**：在 [src/prompt/ENV_PROMPT.md](src/prompt/ENV_PROMPT.md) 最前部明确区分控制台输出与 Telegram 工具输出，要求收到 `[TG ...]` 时必须调用 `telegram_send_*` 回复且不要在控制台复述正文。
+- **方案 3 — 精简工具模式（`compactTools`，默认关、改完重启 World 生效）**：专治反代 API / 劣质中转站面对 47 个工具 schema 时退化为控制台纯文本回复。开启后仅向模型暴露 10 个核心日常工具（`status / list_chats / search_chats / read_messages / send_message / download_media / send_media / find_local_media / send_sticker / list_stickers`），同步精简 `{{telegram.capabilities}}`（`describe.json` 仍保持全量 47 工具声明）。
+- **方案 4 — 代码级硬兜底自动补发（`autoRescueReply`，默认开、热生效）**：新增 [src/inbound/rescue.ts](src/inbound/rescue.ts)，接入 Cortico World API v6 原生 `outputTap()`、`onEventsSettled()`、`onRunPhase()`、`onTurnEnded()`、`onHandoffEnded()` 钩子。当本回合**严格仅由单个 TG 私聊/群聊的唤醒事件触发**（结合 `host.store` 游标核验同期无控制台/桌宠/其他平台或多会话混入），模型却未调用任何 TG 发送工具、`console_send`、`end_turn` 或其他通道发言工具，而是直接把普通对话正文输出到了主 session 并自然结束时，插件自动过滤 `<think>` 思考块并拦截疑似泄漏的 `<tool_call>` / JSON / 系统标签后，直接将正文补发回原 Telegram 会话（群聊自动引用触发消息并保留话题归属），走完整白名单/策略/限流链路并写审计日志。上述 3 项兼容开关统一收口在「行为 → 反代 / 模型兼容」分组中（行为页共 **20 项**，不与「配置」页重复）。
+- **贴纸与语音自然表达轻量加权（按能力感知、服从人设、与其它扩展无冲突）**：
+  - 在 [src/prompt/ENV_PROMPT.md](src/prompt/ENV_PROMPT.md) 顶部增设「自然表达」短段，仅作为可选加分提醒（绝不强制每句带图、不覆盖人设、不与桌宠/情绪/TTS/其他表情包扩展冲突）；
+  - `{{telegram.stickers}}` 新增展示账号已装 Telegram 贴纸包列表（5 分钟缓存，含短名与张数），让弱模型与精简工具模式无需额外查询就知道手上有哪些可用贴纸；
+  - `{{telegram.media}}` 与 `inboundRouteHint` 仅在实际具备贴纸素材或语音发送能力（可用 `ffmpeg` / 已配语音目录）时才附带极轻量的可选表达提示，无能力时不提示、不强求。
+
+### 关键 `teleproto@1.233.0` 真实协议 Bug 修复
+- **修复 RPC 错误码分类失效（导致 2FA、S-10 致命保护与 FloodWait 漏判）**：`teleproto` 将可读英文放在 `error.message`，把协议错误码（`SESSION_PASSWORD_NEEDED` / `SESSION_REVOKED` / `AUTH_KEY_DUPLICATED` / `PEER_FLOOD` / `FLOOD_WAIT_X`）放在 `error.errorMessage` 与 `error.seconds`。新增 `extractRpcErrorText()` 并重构 `classifyFatal` / `classifyAuthError` / `floodWaitSeconds` / `client.guard()` 统一读取，同时将 `PHONE_NUMBER_INVALID` 移出致命封号分类避免输错手机号误锁死。
+- **修复 2FA 两步验证密码提交必崩**：补全 `client.signInWithPassword(apiCredentials, authParams)` 双参数调用（此前漏传首参导致开启两步验证的账号必抛 `TypeError`）。
+- **修复无缩略图大文档触发整文件读入内存（OOM 隐患）**：`fetchThumbnail()` 改为先用 `pickSafeThumb()` 校验媒体确实携带可下载且 ≤2 MB 的非矢量缩略图后再调用 `downloadMedia`，不再因无缩略图的 `.zip`/`.mkv`/`.tgs` 退回整文件下载进堆内存。
+- **修复登出后原地重登永久收不到消息**：移除 `AuthMachine.logout()` 在 `port.logOut()` 之后多余的 `port.disconnect()`（此前会顺手清空 `handlers`），并把 `client.ts` 的生命周期与更新处理器销毁器彻底拆分。
+- **修复多项底层协议细节**：
+  - 修复 `UpdateDeleteChannelMessages` 构造普通对象缺少 `SUBCLASS_OF_ID` 导致超级群/频道撤回事件 100% 丢失（改为 `new Api.PeerChannel`）；
+  - 修复论坛话题 `toMsg()` 读取不存在的 `forumTopicId` 字段导致话题顶层消息丢失 `topicId` 并误触发群回复回查（改按 `replyTo.forumTopic === true` + `replyToTopId` 正确区分）；
+  - 修复 9 位老频道 ID 归一化与 `teleproto` 的 `"-100" + id` 字符串规则不匹配（新增 `markChannelId()` 与正则 `isChannelId()`）；
+  - 修复 `SentTracker` 因 `UpdateMessageID` 先于 RPC 返回触发二次 `onMessageId()` 写入跨群通配 `*:<id>` 的污染，以及 `cancelSend()` 误清空既有 `lastSendAt`；
+  - 修复 `toInputUser` 放行 `InputUserEmpty`、`inputDocumentOf` 传入非 `Buffer` `Uint8Array`、`sendText` 分段上限（15 段）与部分失败回报已发 ID、`sendFile`/`sendAlbum` 1024 字 caption 预校验与 `parseMode: false`、`editText` 支持原生 `@提及`、转码临时 `.ogg` 语音文件 `finally` 自动清理、`floodSleepThreshold: 0` 消除双重睡眠、`raw.getSender()` 预热发信人昵称与 `userNameCache` 命名空间隔离、`reactions.ts` 取最新反应者 `recent[0]`、`topics()` 捕获 `CHANNEL_FORUM_MISSING` 返回空数组、`participants()` 兼容基础群搜索与管理员筛选。
+
+### 安全与运行时加固
+- **修复 `watchSelf` 越过白名单泄露非白名单自发消息**：手机/电脑版发出的消息现在严格校验监听开关与白名单，名单外彻底丢弃不入事件库也不写 `state.json`；且 `msg.viaClient === true` 在 `echo` 模式下不再二次唤醒模型，彻底杜绝自言自语死循环。
+- **修复 `as_voice` / 唱歌目录策略绕过与跨会话转发漏洞**：`as_voice` 与 `isSongDirPath` 改为强制校验真实音频文件（`.ogg/.opus` 校验 `OggS` 魔术头），相册统一按 `file` 策略；`telegram_forward_messages` 补充源会话 `from` 白名单校验；`telegram_unblock_user` 补齐 `danger` 策略与 `guard.blockUser`；`isBotChat()` 在 RPC 瞬时失败时改为 fail-closed。
+- **自然语言审批加固**：修复 `classifyOwnerReply()` 将 `"not ok"` / `"not sure"` / `"可以不"` / `"不太可以"` / `"发给他个屁"` 误判为同意的漏洞；改用密码学 `crypto.randomInt` 生成审批码并设队列上限（50 条）；多条待审并存时改为列出清单要求点码确认避免误批；补齐审批结果写入 `audit.jsonl` 与事件流；修复 `handleApprovalCommand` 原子 `take()` 与补课期间误触发 `!ok`。
+- **路径护栏、审计脱敏、Windows ACL 与依赖安装加固**：
+  - `resources-guard.ts` 先展开 `realpathSync.native` 再检盘符根，拦截 `C:\Users` / `/home` / `/Users` / `/root`、UNC 根与管理共享（`C$`），`setResources` 同步拦截部署根目录与数据目录；
+  - `resources.ts` `realPathPrefix` 去除 `\\?\` 前缀，`resolveForSend` 校验 `isFile()` 并扩充敏感文件名/数据库黑名单，`scanRecent` 过滤敏感文件，`ResourceIndex.save` 改原子写；
+  - `audit.ts` 修复 JSON 序列化键值对（`"password":"..."`）、带分隔符国际手机号与 Telegram Bot Token 漏脱敏，`withAudit` 修复 `'denied'` 死分支并记录 `chat_id`；
+  - `acl.ts` 将 Windows `icacls` 合并为单次原子调用（消除空 DACL 锁死窗口）并跳过不存在文件；
+  - `deps.ts` 过滤子进程环境变量中的宿主密钥、移除危险父目录安装回退并增加 5 分钟超时；`stop()` 同步终止在途依赖安装；
+  - `proxy.ts` 报错不再回显含密码/secret 的原始 URL，禁止对 `env` 代理与 407 鉴权失败静默降级直连，本地 PAC 禁止跨站重定向并限流读取字节；
+  - `InstanceLock` 改原子心跳写盘（`tmp → rename`）并修复容器 PID 1 重启死锁；`auth.ts` 修复 7–8 位手机号未掩码泄露。
+- **运行时、面板与工具体验修复**：
+  - 修复群回复无缓存 `getMessage` RPC 风暴（引入有界 `quoteOutCache`）；
+  - 修复 `stop()` 停机顺序竞态、`onRevoked`/`logout` 未停 `presenceTimer` 导致每分钟复活死连接、以及存储管理清除 session 不登出问题；
+  - 修复入站音频 MIME 归一化顺序（兼容 `audio/opus; codecs=opus`）、合并窗口按 `(chatId, topicId)` 分桶防论坛话题混并、停机/投递后再推进游标、群聊渲染带 `(#senderId)` 防冒充、编辑/删除失效 `quoteCache`、`ownerUserId` 上限提升至 `Number.MAX_SAFE_INTEGER` 并合并 `ownerUserIds`、`sendLocalSticker` 支持裸文件名、`openDir` 防非法类型/非目录/无 `xdg-open` 崩溃、`listChats` 带筛选扩大拉取窗口、`telegram_read_messages` 输出消息时间；
+  - WebUI：`api_hash` 改密码框、`autocomplete="off"`、登录后清空内存手机号与密码框、修复只读目录文案与无包管理器时隐藏安装按钮；补齐 `settings.ts` 英文标签；修复 `scripts/probe.mts` 移除已删的 `telegram` 检查；CI `verify.yml` 增加 `ubuntu-latest` 矩阵与 `npm ci`，`release.yml` 增加标签与版本一致性校验。
+
 ## 0.45.0 — 模型自适应直听语音 + 群聊与发送体验全面升级
 
 ### 模型自适应能力（零新增硬开关）

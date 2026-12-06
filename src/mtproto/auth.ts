@@ -8,7 +8,9 @@
  *  - 登出只注销本条授权（`port.logOut()`），绝不 `resetAuthorizations`（PLAN §12.1）。
  */
 
+import { extractRpcErrorText } from './errors.ts';
 import type { AccountInfo, AuthStatus } from './port.ts';
+import { floodWaitSeconds } from './ratelimit.ts';
 import type { SessionStore } from './session-store.ts';
 
 /** 登录需要的端口子集。 */
@@ -35,34 +37,38 @@ export interface AuthLogger {
 
 const NOOP_LOG: AuthLogger = { info() {}, warn() {}, error() {} };
 
-/** 手机号掩码：`+8613800138000` → `+86 138****8000`。 */
+/** 手机号掩码：`+8613800138000` → `+86 138****8000`；短号（含 7–8 位）保证至少掩码 3 位，绝不明文泄露。 */
 export function maskPhone(raw: string): string {
   const s = raw.trim();
   if (!s) return '';
   const plus = s.startsWith('+') ? '+' : '';
   const digits = s.replace(/\D/g, '');
   if (digits.length < 7) return `${plus}${'*'.repeat(digits.length)}`;
+  if (digits.length < 10) {
+    const keepTail = Math.min(3, digits.length - 4);
+    return `${plus}${'*'.repeat(digits.length - keepTail)}${digits.slice(-keepTail)}`;
+  }
   // 国家码长度：+1/+7 一位；其余按 12 位以上取两位（+86/+44/+81…），更长的少数情况也够用
   const ccLen = digits.startsWith('1') || digits.startsWith('7') ? 1 : digits.length >= 12 ? 2 : 1;
   const cc = digits.slice(0, ccLen);
   const body = digits.slice(ccLen);
-  const head = body.slice(0, Math.max(1, Math.min(3, body.length - 4)));
+  const head = body.slice(0, Math.max(1, Math.min(3, body.length - 6)));
   const tail = body.slice(-4);
-  const stars = '*'.repeat(Math.max(0, body.length - head.length - 4));
+  const stars = '*'.repeat(Math.max(2, body.length - head.length - 4));
   return `${plus}${cc} ${head}${stars}${tail}`;
 }
 
 /** 把库抛出来的 RPC 错误翻成人话；同时给出是否属于「需要重新登录」。 */
-export function classifyAuthError(message: string): {
+export function classifyAuthError(errorOrMessage: unknown): {
   kind: 'password-needed' | 'code-invalid' | 'code-expired' | 'phone-invalid' | 'flood' | 'revoked' | 'api-id' | 'other';
   human: string;
   retryAfterSec?: number;
 } {
+  const message = extractRpcErrorText(errorOrMessage);
   const m = message.toUpperCase();
-  const flood = /FLOOD_WAIT_(\d+)/.exec(m);
-  if (flood) {
-    const sec = Number(flood[1]);
-    return { kind: 'flood', human: `请求太频繁，请等待 ${sec} 秒后重试`, retryAfterSec: sec };
+  const floodSec = floodWaitSeconds(errorOrMessage);
+  if (floodSec !== null) {
+    return { kind: 'flood', human: `请求太频繁，请等待 ${floodSec} 秒后重试`, retryAfterSec: floodSec };
   }
   if (m.includes('API_ID_PUBLISHED_FLOOD')) {
     return {
@@ -138,8 +144,7 @@ export class AuthMachine {
         this.log.info('已用本地 session 恢复登录', { accountId: account.id });
         return this.set({ step: 'authorized', account });
       } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        const c = classifyAuthError(detail);
+        const c = classifyAuthError(error);
         if (c.kind === 'revoked') {
           this.store.clear();
           this.log.warn('会话已被其他设备终止，本地 session 已清除', { reason: c.human });
@@ -154,10 +159,13 @@ export class AuthMachine {
   /** 第一步：发验证码。phone 需带国家码，如 +8613800138000。 */
   startLogin(phone: string): Promise<AuthStatus> {
     return this.enqueue(async () => {
+      if (this.current.step === 'authorized') {
+        return this.set({ ...this.current, detail: '当前已登录；如需切换账号请先点击「退出登录」' });
+      }
       const raw = phone.trim();
       const masked = maskPhone(raw);
       if (!/^\+?\d{6,20}$/.test(raw.replace(/[\s-]/g, ''))) {
-        return this.set({ step: this.current.step, phoneMasked: masked, detail: '手机号格式不对，需要带国家码，例如 +8613800138000' });
+        return this.set({ ...this.current, phoneMasked: masked, detail: '手机号格式不对，需要带国家码，例如 +8613800138000' });
       }
       this.phone = raw.replace(/[\s-]/g, '');
       try {
@@ -172,7 +180,7 @@ export class AuthMachine {
           detail: viaApp ? '验证码已发送到你的 Telegram 客户端（App 内消息）' : '验证码已通过短信发送',
         });
       } catch (error) {
-        const c = classifyAuthError(error instanceof Error ? error.message : String(error));
+        const c = classifyAuthError(error);
         this.log.warn('发送验证码失败', { reason: c.human });
         return this.set({ step: 'error', phoneMasked: masked, detail: c.human });
       }
@@ -197,9 +205,14 @@ export class AuthMachine {
         }
         return await this.finishAuthorized();
       } catch (error) {
-        const c = classifyAuthError(error instanceof Error ? error.message : String(error));
+        const c = classifyAuthError(error);
         if (c.kind === 'password-needed') {
           return this.set({ step: 'password_needed', phoneMasked: maskPhone(this.phone) });
+        }
+        if (c.kind === 'code-expired') {
+          this.codeHash = undefined;
+          this.log.warn('验证码已过期', { reason: c.human });
+          return this.set({ step: 'idle', phoneMasked: maskPhone(this.phone), detail: c.human });
         }
         this.log.warn('验证码登录失败', { kind: c.kind, reason: c.human });
         return this.set({ step: c.kind === 'revoked' ? 'revoked' : 'code_sent', phoneMasked: maskPhone(this.phone), detail: c.human });
@@ -218,7 +231,7 @@ export class AuthMachine {
         await this.port.checkPassword(password);
         return await this.finishAuthorized();
       } catch (error) {
-        const c = classifyAuthError(error instanceof Error ? error.message : String(error));
+        const c = classifyAuthError(error);
         this.log.warn('两步验证失败', { kind: c.kind });
         return this.set({ step: 'password_needed', phoneMasked: this.phone ? maskPhone(this.phone) : undefined, detail: c.kind === 'other' ? '密码不对' : c.human });
       }
@@ -231,7 +244,13 @@ export class AuthMachine {
     if (!session) {
       return this.set({ step: 'error', detail: '登录成功但拿不到 session 串，请重试' });
     }
-    this.store.write(session);
+    try {
+      this.store.write(session);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      this.log.error('保存本地 session 失败', { reason });
+      return this.set({ step: 'error', detail: `登录成功但本地保存 session 失败：${reason}` });
+    }
     let account: AccountInfo | undefined;
     try {
       account = await this.port.me();
@@ -244,7 +263,7 @@ export class AuthMachine {
     return this.set({ step: 'authorized', account });
   }
 
-  /** 登出：只注销本条授权 + 清本地 session。 */
+  /** 登出：只注销本条授权 + 清本地 session（保留客户端事件监听器，支持原地重登）。 */
   logout(): Promise<AuthStatus> {
     return this.enqueue(async () => {
       try {
@@ -252,17 +271,12 @@ export class AuthMachine {
       } catch (error) {
         // 网络失败也要清本地，否则下次启动会拿死 key 重试
         this.log.warn('auth.logOut 失败，仍然清理本地 session', {
-          reason: error instanceof Error ? error.message : String(error),
+          reason: extractRpcErrorText(error),
         });
       }
       this.store.clear();
       this.phone = undefined;
       this.codeHash = undefined;
-      try {
-        await this.port.disconnect();
-      } catch {
-        // 忽略
-      }
       return this.set({ step: 'idle' });
     });
   }

@@ -10,12 +10,18 @@
 
 export const QUOTE_MAX_CHARS = 120;
 
-/** 把被引用消息的正文压成一行，超长截断。 */
+/** 把被引用消息的正文压成一行，超长截断（不劈开 UTF-16 emoji 代理对）。 */
 export function compactQuote(text: string, max = QUOTE_MAX_CHARS): string {
   const flat = (text ?? '').replace(/\s+/g, ' ').trim();
   if (!flat) return '';
   if (flat.length <= max) return flat;
-  return `${flat.slice(0, max - 1)}…`;
+  let cut = Math.max(1, max - 1);
+  const prev = flat.charCodeAt(cut - 1);
+  const next = flat.charCodeAt(cut);
+  if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+    cut = Math.max(1, cut - 1);
+  }
+  return `${flat.slice(0, cut)}…`;
 }
 
 /** 生成引用标记；没有正文时退回老格式（只有编号）。 */

@@ -7,9 +7,24 @@
  *    长的直接如实报错——不要在后台闷头等十分钟，那期间用户以为消息发出去了。
  */
 
-/** 从 RPC 错误里取 `FLOOD_WAIT_X` 的秒数；不是限流错误返回 null。 */
-export function floodWaitSeconds(message: string): number | null {
-  const match = /FLOOD_WAIT_(\d+)/i.exec(message);
+import { extractRpcErrorText } from './errors.ts';
+
+/** 从 RPC 错误里取 `FLOOD_WAIT_X` / `FloodWaitError.seconds` 的秒数；不是限流错误返回 null。 */
+export function floodWaitSeconds(errorOrMessage: unknown): number | null {
+  if (errorOrMessage && typeof errorOrMessage === 'object') {
+    const e = errorOrMessage as { seconds?: unknown; errorMessage?: unknown; name?: unknown };
+    const code = `${String(e.errorMessage ?? '')} ${String(e.name ?? '')}`.toUpperCase();
+    if (
+      typeof e.seconds === 'number'
+      && Number.isFinite(e.seconds)
+      && e.seconds >= 0
+      && (code.includes('FLOOD') || code.includes('SLOWMODE'))
+    ) {
+      return e.seconds;
+    }
+  }
+  const text = extractRpcErrorText(errorOrMessage);
+  const match = /(?:FLOOD_WAIT|SLOWMODE_WAIT)_(\d+)/i.exec(text);
   if (!match?.[1]) return null;
   const seconds = Number(match[1]);
   return Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
@@ -48,8 +63,8 @@ export class RateLimiter {
 
   /** 还要等多少毫秒（不睡）。 */
   waitFor(chatId: number, now = this.now()): number {
-    const perChat = this.opts.perChatMs ?? 1000;
-    const perMinute = this.opts.globalPerMinute ?? 20;
+    const perChat = Math.max(0, Number(this.opts.perChatMs ?? 1000) || 0);
+    const perMinute = Math.max(1, Math.floor(Number(this.opts.globalPerMinute ?? 20) || 20));
 
     const last = this.lastByChat.get(chatId);
     const chatWait = last === undefined ? 0 : Math.max(0, last + perChat - now);

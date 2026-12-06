@@ -23,6 +23,12 @@ export interface StickerTag {
 
 export type StickerTagMap = Record<string, StickerTag>;
 
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function emptyMap(): StickerTagMap {
+  return Object.create(null) as StickerTagMap;
+}
+
 export class StickerTagStore {
   private cache: StickerTagMap | null = null;
   readonly path: string;
@@ -33,36 +39,50 @@ export class StickerTagStore {
 
   all(): StickerTagMap {
     if (this.cache) return this.cache;
+    const clean = emptyMap();
     try {
-      if (!existsSync(this.path)) {
-        this.cache = {};
-        return this.cache;
+      if (existsSync(this.path)) {
+        const raw = JSON.parse(readFileSync(this.path, 'utf8')) as unknown;
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+            if (FORBIDDEN_KEYS.has(key) || !value || typeof value !== 'object') continue;
+            clean[key] = value as StickerTag;
+          }
+        }
       }
-      const raw = JSON.parse(readFileSync(this.path, 'utf8')) as StickerTagMap;
-      this.cache = raw && typeof raw === 'object' ? raw : {};
     } catch {
-      this.cache = {};
+      // 损坏文件视为空映射
     }
+    this.cache = clean;
     return this.cache;
   }
 
   get(name: string): StickerTag | undefined {
-    return this.all()[name];
+    if (!name || FORBIDDEN_KEYS.has(name)) return undefined;
+    const map = this.all();
+    return Object.prototype.hasOwnProperty.call(map, name) ? map[name] : undefined;
   }
 
   /** 写入一批标签；返回真正新增/更新的条数。 */
   save(entries: Array<{ name: string; tags: string[]; usage: string; size: number }>): number {
-    const map = { ...this.all() };
+    if (!Array.isArray(entries)) return 0;
+    const map = Object.assign(emptyMap(), this.all());
     let changed = 0;
     for (const entry of entries) {
-      const name = entry.name.trim();
-      if (!name) continue;
-      const tags = entry.tags.map((tag) => tag.trim()).filter(Boolean).slice(0, 12);
-      if (!tags.length && !entry.usage.trim()) continue;
+      if (!entry || typeof entry !== 'object') continue;
+      const name = typeof entry.name === 'string' ? entry.name.trim() : '';
+      if (!name || FORBIDDEN_KEYS.has(name)) continue;
+      const tags = (Array.isArray(entry.tags) ? entry.tags : [])
+        .filter((tag): tag is string => typeof tag === 'string')
+        .map((tag) => tag.trim())
+        .filter(Boolean)
+        .slice(0, 12);
+      const usage = typeof entry.usage === 'string' ? entry.usage.trim() : '';
+      if (!tags.length && !usage) continue;
       map[name] = {
         tags,
-        usage: entry.usage.trim(),
-        size: entry.size,
+        usage,
+        size: Number.isFinite(entry.size) ? Number(entry.size) : 0,
         updatedAt: Date.now(),
       };
       changed += 1;
@@ -89,19 +109,17 @@ export class StickerTagStore {
    * `files` 必须带 size，用来判断内容是否变化。
    */
   pending<T extends { name: string; size: number }>(files: readonly T[]): T[] {
-    const map = this.all();
     return files.filter((file) => {
-      const tag = map[file.name];
+      const tag = this.get(file.name);
       return !tag || tag.size !== file.size;
     });
   }
 
   /** 统计：总数 / 已标 / 待标。 */
   summary(files: readonly { name: string; size: number }[]): { total: number; tagged: number; pending: number } {
-    const map = this.all();
     let tagged = 0;
     for (const file of files) {
-      const tag = map[file.name];
+      const tag = this.get(file.name);
       if (tag && tag.size === file.size) tagged += 1;
     }
     return { total: files.length, tagged, pending: files.length - tagged };

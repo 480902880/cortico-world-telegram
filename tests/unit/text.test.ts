@@ -66,6 +66,15 @@ console.log('\n# parseMentionLinks');
   const badId = parseMentionLinks('无效 [人](tg://user?id=0) 保持原样');
   eq('id=0 不误转', badId.text, '无效 [人](tg://user?id=0) 保持原样');
   eq('id=0 无提及', badId.mentions, []);
+
+  // 0.46.0 回归：嵌套 [ 与带首尾空白的显示名
+  const nested = parseMentionLinks('看 [前缀 [光钻](tg://user?id=8451093530) 收到');
+  eq('嵌套 [ 不吞掉前缀', nested.text, '看 [前缀 光钻 收到');
+  eq('嵌套 [ 提及切片精确命中', nested.text.slice(nested.mentions[0]!.offset, nested.mentions[0]!.offset + nested.mentions[0]!.length), '光钻');
+
+  const spaced = prepareTelegramChunks('[ 光钻 ](tg://user?id=8451093530)', 100);
+  eq('首尾空白提及不丢失', spaced[0]?.mentions.length, 1);
+  eq('首尾空白提及切片正确', spaced[0]?.text.slice(spaced[0]!.mentions[0]!.offset, spaced[0]!.mentions[0]!.offset + spaced[0]!.mentions[0]!.length), '光钻');
 }
 
 console.log('\n# splitTelegramText');

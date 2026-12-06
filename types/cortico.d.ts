@@ -136,13 +136,67 @@ declare module 'cortico/core/types.ts' {
     child(name: string): Logger;
   }
 
+  // ── 事件库只读视图 / 输出流旁路 / 轮次状态 ──────────────
+  /** 来源：core/types.ts:event-store */
+  export interface EventRangeQuery {
+    source?: string;
+    fromCursor?: number;
+    toCursor?: number;
+    limit?: number;
+  }
+
+  export interface EventStoreReader {
+    get(cursor: number): EventEnvelope | undefined;
+    latestCursor(): number;
+    range(q: EventRangeQuery): EventEnvelope[];
+  }
+
+  /** 来源：protocol/open-responses/generated.ts（按需子集） */
+  export interface StreamEvent {
+    type: string;
+    delta?: string;
+    text?: string;
+    item?: {
+      type?: string;
+      name?: string;
+      status?: string;
+      content?: ReadonlyArray<{ type?: string; text?: string }>;
+      [key: string]: unknown;
+    } | null;
+    [key: string]: unknown;
+  }
+
+  /** 来源：core/types.ts:475 */
+  export interface OutputTap {
+    onEvent(event: StreamEvent): void;
+    externalizes?(event: StreamEvent): boolean;
+    onRoundEnd?(): void;
+    onAbort?(reason: string): void;
+  }
+
+  /** 来源：core/types.ts:919 */
+  export interface RunPhase {
+    state: 'idle' | 'delivering' | 'model' | 'tools' | 'backoff' | 'handoff';
+    round?: number;
+    running: readonly string[];
+    retryAt?: string;
+    enteredAt: string;
+  }
+
+  /** 来源：core/types.ts:936 */
+  export interface IncompleteTurnContext {
+    kind: 'response-incomplete';
+    responseId: string;
+    incompleteReason: string | null;
+  }
+
   // ── 宿主 ──────────────────────────────────────────────
   /** 来源：core/types.ts:687 */
   export interface WorldHost {
     pushEvent(e: PushableEvent, opts?: PushOptions): Promise<EventEnvelope>;
     pushDeferred(e: unknown, opts?: { trigger?: TriggerMode }): void;
     pushCandidate?(spec: unknown, opts?: { trigger?: TriggerMode }): Promise<readonly EventEnvelope[]>;
-    store: unknown;
+    store: Partial<EventStoreReader> & Record<string, unknown>;
     drainPendingEvents(filter: (e: EventEnvelope) => boolean): Promise<EventEnvelope[]>;
     withdrawPending?(cursor: number): Promise<boolean>;
     promotePending?(cursor: number, trigger: 'flush' | 'preempt' | 'interrupt'): Promise<boolean>;
@@ -209,13 +263,13 @@ declare module 'cortico/core/types.ts' {
     envPromptVars(): Record<string, string> | null | Promise<Record<string, string> | null>;
     tools(): ToolDef[];
     webUi?(language?: import('cortico/core/language.ts').Language): WorldWebUiDecl;
-    outputTap?(): unknown;
+    outputTap?(): OutputTap | undefined;
     start(host: WorldHost): Promise<void>;
     stop(): Promise<void>;
     onHandoffEnded?(): void;
-    onTurnEnded?(): void;
+    onTurnEnded?(context?: IncompleteTurnContext): void;
     onEventsSettled?(events: readonly EventEnvelope[], outcome: 'delivered' | 'discarded'): void;
-    onRunPhase?(phase: unknown): void;
+    onRunPhase?(phase: RunPhase): void;
     shutdownVerification?(language: import('cortico/core/language.ts').Language): readonly unknown[];
   }
 }

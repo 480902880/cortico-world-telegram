@@ -48,7 +48,7 @@ const FORUM_ALTERNATIVES = [
 /** 这些是「构造器存在即可」的补充项，不单独计数。 */
 const EXTRA_API = ['InputReplyToMessage', 'InputMediaDocument', 'UpdateMessageID'] as const;
 
-const LIB_IDS = ['teleproto', 'telegram'] as const;
+const LIB_IDS = ['teleproto'] as const;
 type LibId = (typeof LIB_IDS)[number];
 
 interface Check {
@@ -225,7 +225,7 @@ for (const lib of LIB_IDS) reports.push(await probeLib(lib));
 
 if (!jsonOnly) {
   console.log(render(reports));
-  console.log('\n结论：六项全 OK 的库定为 MT_LIB；两库都 OK 时优先 teleproto（活跃维护）。');
+  console.log('\n结论：全部探测项 OK 即表示当前 teleproto 兼容正常。');
 }
 
 if (online) {

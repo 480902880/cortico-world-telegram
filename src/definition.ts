@@ -137,12 +137,12 @@ export const TELEGRAM: WorldDefinition<TelegramConfigSection> = {
         en: 'Edits a message this account sent (within ~48h).',
       },
       telegram_delete_message: {
-        zh: '删除消息；默认需要真人回「!ok 码」批准。',
-        en: 'Deletes messages; needs user approval (!ok CODE) by default.',
+        zh: '删除消息（受「删除消息」策略控制：允许 / 先问我 / 不允许）。',
+        en: 'Deletes messages (controlled by guard.deleteRevoke: auto / ask / deny).',
       },
       telegram_forward_messages: {
-        zh: '把消息转发到别的会话；转出白名单需要审批。',
-        en: 'Forwards messages; forwarding outside the allow list needs approval.',
+        zh: '在白名单会话之间转发消息（来源与目标都必须在监听名单里）。',
+        en: 'Forwards messages between allowlisted chats (both source and target must be allowlisted).',
       },
       telegram_send_reaction: {
         zh: '给某条消息加一个 emoji 反应。',

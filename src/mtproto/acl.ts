@@ -16,6 +16,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { userInfo } from 'node:os';
 
 /** 本地管理员组与 SYSTEM 的固定 SID。 */
@@ -30,16 +31,18 @@ export interface AclStep {
 
 /**
  * 生成加固步骤（纯函数，便于测试）。
+ * 使用单条原子 icacls 命令同时关继承并授权（避免先 /inheritance:r 后 /grant:r 之间出现空 DACL 锁死窗口）。
  * `user` 形如 `DOMAIN\name` 或 `name`；为空则跳过"本人"这一条。
  */
 export function aclPlan(file: string, user: string): AclStep[] {
-  const steps: AclStep[] = [
-    { args: [file, '/inheritance:r'], what: '关闭权限继承' },
-  ];
   const grants = [`${SID_SYSTEM}:(F)`, `${SID_ADMINS}:(F)`];
   if (user.trim()) grants.push(`${user.trim()}:(F)`);
-  steps.push({ args: [file, '/grant:r', ...grants], what: '只授权本人/SYSTEM/管理员' });
-  return steps;
+  return [
+    {
+      args: [file, '/inheritance:r', '/grant:r', ...grants],
+      what: '关闭权限继承并仅授权本人/SYSTEM/管理员',
+    },
+  ];
 }
 
 /** 当前用户写成 `DOMAIN\name`（icacls 认这种形式）；拿不到就只返回用户名。 */
@@ -91,9 +94,10 @@ export interface HardenResult {
   skipped?: boolean;
 }
 
-/** 给一个文件加 ACL（只在 Windows 上做；其它平台直接跳过）。 */
+/** 给一个文件加 ACL（只在 Windows 上做；非 Windows 或文件不存在直接跳过）。 */
 export async function hardenFileAcl(file: string, user = currentUserName()): Promise<HardenResult> {
   if (process.platform !== 'win32') return { ok: true, skipped: true };
+  if (!existsSync(file)) return { ok: true, skipped: true };
   for (const step of aclPlan(file, user)) {
     const out = await runOnce(step.args);
     if (out.code !== 0) {

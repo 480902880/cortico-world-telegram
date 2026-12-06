@@ -8,6 +8,7 @@
  *  - 与 Telegram Desktop 的 tdata 无关，本模块从不读写它。
  */
 
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, chmodSync, writeFileSync, renameSync, unlinkSync, rmSync } from 'node:fs';
 import { chmod, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -364,7 +365,7 @@ interface LockFileBody {
 export class InstanceLock {
   private held = false;
   private timer: ReturnType<typeof setInterval> | null = null;
-  private readonly token = `${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+  private readonly token = `${process.pid}-${randomUUID().slice(0, 12)}`;
   private readonly heartbeatMs: number;
   private readonly staleMs: number;
   private readonly now: () => number;
@@ -436,7 +437,10 @@ export class InstanceLock {
           this.stopHeartbeat();
           return;
         }
-        writeFileSync(this.paths.lock, JSON.stringify(this.body()), 'utf8');
+        // 原子写入心跳（tmp → rename），防止另一进程在写盘中途读到半截 JSON 误判为坏锁并抢锁
+        const tmp = `${this.paths.lock}.${this.token}.tmp`;
+        writeFileSync(tmp, JSON.stringify(this.body()), 'utf8');
+        renameSync(tmp, this.paths.lock);
       } catch {
         // 心跳失败不致命，下一轮再试
       }
@@ -475,11 +479,12 @@ export class InstanceLock {
     }
   }
 
-  /** 陈旧判定：进程不在了，或者心跳太久没更新（PID 被复用给了别的程序）。 */
+  /** 陈旧判定：进程不在了，或者心跳太久没更新（覆盖 PID 复用与容器 PID 1 重启场景）。 */
   private isStale(holder: LockFileBody): boolean {
     if (holder.pid === process.pid && this.held) return false;
     if (!isAlive(holder.pid)) return true;
-    if (holder.pid === process.pid) return false;
+    // 同一 PID 但并非本实例持有且 token 不同（例如容器内 PID 1 重启后留下旧锁）：按心跳超时判定，不永久死锁
+    if (holder.pid === process.pid && (!holder.token || holder.token === this.token)) return false;
     const beat = holder.beat ?? holder.since;
     if (!beat) return true;
     return this.now() - beat > this.staleMs;

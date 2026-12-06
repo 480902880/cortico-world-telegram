@@ -55,8 +55,9 @@ export function parseReactionUpdate(raw: RawReactionUpdate, resolvePeer: PeerRes
     : Array.isArray(raw?.recentReactions)
       ? raw!.recentReactions!
       : [];
-  const last = recent.length ? recent[recent.length - 1] : undefined;
-  const rawUid = last?.userId ?? last?.peerId?.userId;
+  // Telegram 的 recentReactions 按时间倒序排列（[0] 为最新点击反应的人）
+  const latest = recent.length ? recent[0] : undefined;
+  const rawUid = latest?.userId ?? latest?.peerId?.userId;
   const userId = rawUid ? Number(rawUid) : undefined;
   // 集合空了 = 所有反应都被取消
   const removed = results.length === 0;

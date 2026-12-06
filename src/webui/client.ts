@@ -230,7 +230,7 @@ function depsCard(ctx: WebUiPanelContext): HTMLElement {
       ? `⚠ ${status.managerProblem}`
       : `⚠ 还需要安装依赖：${status.missing.join('、')}${status.hasDist ? '' : '；面板产物 dist/webui.js 也缺'}`;
     line.style.color = '#d29922';
-    installBtn.style.display = '';
+    installBtn.style.display = status.managerProblem ? 'none' : '';
     logBox.style.display = 'none';
   };
 
@@ -399,15 +399,19 @@ function loginPanel(): { mount(ctx: WebUiPanelContext): void } {
         body.replaceChildren();
 
         if (step === 'authorized') {
+          lastPhone = '';
           body.append(...authorizedSection(status, ctx, call, () => refresh(false)));
           return;
         }
 
         if (step === 'password_needed') {
           const pwd = field('两步验证密码', { type: 'password', placeholder: '账号的两步验证密码' });
+          pwd.autocomplete = 'off';
           const submit = el('button', BUTTON, '提交密码');
           submit.onclick = async () => {
-            const next = await call('submit_password', [pwd.value]);
+            const val = pwd.value;
+            pwd.value = '';
+            const next = await call('submit_password', [val]);
             if (next) await refresh();
           };
           const card = el('div', CARD);
@@ -418,6 +422,7 @@ function loginPanel(): { mount(ctx: WebUiPanelContext): void } {
 
         if (step === 'code_sent') {
           const code = field('验证码', { placeholder: 'Telegram 里收到的 5 位数字' });
+          code.autocomplete = 'one-time-code';
           const submit = el('button', BUTTON, '提交验证码');
           submit.onclick = async () => {
             const next = await call('submit_code', [code.value]);
@@ -441,6 +446,7 @@ function loginPanel(): { mount(ctx: WebUiPanelContext): void } {
 
         // idle / error / revoked：手机号入口（同时提供凭据卡片，避免内置凭据限流或未登录时无法改 api_id / api_hash）
         const phone = field('手机号', { placeholder: '+8613800138000' });
+        phone.autocomplete = 'off';
         const send = el('button', BUTTON, '发送验证码');
         send.onclick = async () => {
           lastPhone = phone.value.trim();
@@ -462,7 +468,9 @@ function loginPanel(): { mount(ctx: WebUiPanelContext): void } {
       ): HTMLElement => {
         const cred = el('div', CARD);
         const apiId = field('api_id', { value: String(status.credentials.apiId || '') });
-        const apiHash = field('api_hash', { placeholder: status.credentials.apiHashMasked || '32 位十六进制' });
+        apiId.autocomplete = 'off';
+        const apiHash = field('api_hash', { type: 'password', placeholder: status.credentials.apiHashMasked || '32 位十六进制' });
+        apiHash.autocomplete = 'off';
         const saveCred = el('button', BUTTON, '保存凭据');
         saveCred.onclick = async () => {
           const res = await invoke('set_credentials', [apiId.value, apiHash.value]);
@@ -844,7 +852,7 @@ function resourcesPanel(): { mount(ctx: WebUiPanelContext): void } {
           row.status.textContent = `✓ 存在，${dir.files} 个文件`;
           row.status.style.color = '#2ea043';
         } else if (dir.configured && dir.exists) {
-          row.status.textContent = '⚠ 存在但不可读';
+          row.status.textContent = `⚠ 存在但只读，${dir.files} 个文件`;
           row.status.style.color = '#d29922';
         } else if (dir.configured) {
           row.status.textContent = '✗ 路径不存在';
@@ -1145,7 +1153,7 @@ function behaviorPanel(): { mount(ctx: WebUiPanelContext): void } {
       const body = el('div', { display: 'grid', gap: '12px' });
       const footer = el('div', { display: 'flex', gap: '8px', marginTop: '12px', alignItems: 'center' });
       const saveBtn = el('button', BUTTON, '保存');
-      footer.append(saveBtn, el('span', LABEL, '保存后立刻生效；凭证与代理仍需重启 World。'));
+      footer.append(saveBtn, el('span', LABEL, '大多数设置保存后立刻生效；精简工具模式与凭据改动需重启 World。'));
       ctx.root.append(bar, body, footer);
       const stopFeedback = installButtonFeedback(ctx.root, bar);
       ctx.signal.addEventListener('abort', stopFeedback);

@@ -106,6 +106,12 @@ export interface TelegramConfigSection {
   rateLimit: { perChatMs: number; globalPerMinute: number };
   /** 会话页双击展开时的默认历史条数（10–900）。 */
   panelHistoryLimit: number;
+  /** 入站唤醒事件末尾附带就地路由提示（提醒模型用 telegram_send_message 回复而非写到控制台，默认开）。 */
+  inboundRouteHint: boolean;
+  /** 代码级硬兜底：纯 TG 唤醒回合里模型忘调任何工具而直接输出纯文本时，自动补发回该 TG 会话（默认开，热生效）。 */
+  autoRescueReply: boolean;
+  /** 精简工具模式：只向模型暴露核心 10 个日常工具，降低反代/中转站/弱模型工具退化率（需重启 World 生效）。 */
+  compactTools: boolean;
   transport: { useWSS: boolean; proxy: string };
 }
 
@@ -158,6 +164,9 @@ export function telegramDefaults(): TelegramConfigSection {
     mediaKeepHours: 72,
     rateLimit: { perChatMs: 1000, globalPerMinute: 20 },
     panelHistoryLimit: 100,
+    inboundRouteHint: true,
+    autoRescueReply: true,
+    compactTools: false,
     transport: { useWSS: true, proxy: '' },
   };
 }
@@ -174,7 +183,7 @@ export function enabledIds(entries: TelegramRosterEntry[] | undefined): Set<numb
 /**
  * 「配置」页签里的可调项。
  *
- * 只放**热更新**字段（读的是 `ctx.cfg` 活引用）；凭据、传输要重启，放在登录面板里。
+ * 只放最基础的**热更新**字段（读的是 `ctx.cfg` 活引用）；凭据与行为/反代兼容开关统一归在对应面板，避免重复。
  */
 export function telegramConfigGroup(language: Language): ConfigGroup {
   const zh = language === 'zh' || language === 'zh-Hant';
@@ -185,8 +194,8 @@ export function telegramConfigGroup(language: Language): ConfigGroup {
       type: 'object',
       title: zh ? 'Telegram' : 'Telegram',
       description: zh
-        ? '监听范围与合并窗口。改动立即生效；凭据与代理需要重启 World。'
-        : 'Watch scope and merge window. Takes effect immediately; credentials and proxy need a restart.',
+        ? '监听范围、合并窗口与媒体缓存，改动立即生效；更多选项见「行为」页。'
+        : 'Watch scope, batching and media retention. Changes take effect immediately; see the Behavior panel for more.',
       properties: {
         'worlds.telegram.watchPrivate': {
           type: 'boolean',

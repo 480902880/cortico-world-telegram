@@ -12,6 +12,8 @@
  *  - 码不能当短期通用授权。
  */
 
+import { randomInt } from 'node:crypto';
+
 export type RiskKind = 'delete' | 'forward' | 'send_outside' | 'contact_write' | 'sticker_set' | 'send_file';
 
 export type GuardPolicy = 'auto' | 'ask' | 'deny';
@@ -32,13 +34,18 @@ export interface ApprovalRequest {
 /** 去掉容易看错的 0/O/1/I。 */
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
-export function makeApprovalCode(random: () => number = Math.random): string {
+export function makeApprovalCode(random?: () => number): string {
   let out = '';
   for (let i = 0; i < 4; i += 1) {
-    out += ALPHABET[Math.floor(random() * ALPHABET.length)] ?? 'A';
+    const idx = random
+      ? Math.min(ALPHABET.length - 1, Math.max(0, Math.floor(random() * ALPHABET.length)))
+      : randomInt(ALPHABET.length);
+    out += ALPHABET[idx] ?? 'A';
   }
   return out;
 }
+
+const MAX_PENDING_APPROVALS = 50;
 
 export interface ApprovalsOptions {
   ttlMs?: number;
@@ -50,12 +57,12 @@ export class Approvals {
   private readonly items = new Map<string, ApprovalRequest>();
   private ttlMs: number;
   private readonly now: () => number;
-  private readonly random: () => number;
+  private readonly random?: () => number;
 
   constructor(opts: ApprovalsOptions = {}) {
     this.ttlMs = opts.ttlMs ?? 5 * 60_000;
     this.now = opts.now ?? (() => Date.now());
-    this.random = opts.random ?? Math.random;
+    this.random = opts.random;
   }
 
   /** 热更新审批有效期（新发起的审批生效）。 */
@@ -63,11 +70,22 @@ export class Approvals {
     if (Number.isFinite(ttlMs) && ttlMs > 0) this.ttlMs = ttlMs;
   }
 
+  /** 清空所有待批准项（停机或登出时调用）。 */
+  clear(): void {
+    this.items.clear();
+  }
+
   /** 登记一次待批准操作，返回带码的请求。 */
   request(kind: RiskKind, summary: string, target: string, run: () => Promise<string>): ApprovalRequest {
     this.purge();
+    // 防止待审队列无限增长：超出上限时淘汰最旧条目
+    while (this.items.size >= MAX_PENDING_APPROVALS) {
+      const oldest = this.items.keys().next().value;
+      if (oldest === undefined) break;
+      this.items.delete(oldest);
+    }
     let code = makeApprovalCode(this.random);
-    for (let attempt = 0; attempt < 8 && this.items.has(code); attempt += 1) {
+    for (let attempt = 0; attempt < 32 && this.items.has(code); attempt += 1) {
       code = makeApprovalCode(this.random);
     }
     const at = this.now();
@@ -136,8 +154,7 @@ export class Approvals {
 /** 解析 `!ok A7F3` / `!no a7f3` / `!ok`（不带码时列清单）。 */
 export function parseApprovalCommand(text: string): { decision: 'ok' | 'no' | 'list'; code?: string } | null {
   const value = text.trim();
-  if (!/^!(ok|no|list)\b/i.test(value)) return null;
-  const match = /^!(ok|no|list)\s*([A-Za-z0-9]{0,8})?/i.exec(value);
+  const match = /^!(ok|no|list)(?:\s+([A-Za-z0-9]{1,8}))?$/i.exec(value);
   if (!match) return null;
   const decision = match[1]?.toLowerCase() as 'ok' | 'no' | 'list';
   const code = match[2]?.trim();
@@ -175,11 +192,11 @@ const ALLOW_EXACT = new Set(['好', '行', '嗯', '发']);
 const ALLOW_ENGLISH = ['ok', 'okay', 'yes', 'sure', 'fine'];
 
 const DENY_PHRASES = [
-  '不行', '不可以', '不好', '不能', '不能发', '不发', '不要', '不用', '不必',
-  '别发', '别给', '别删', '别做', '别弄', '别了', '别吧', '算了', '不给', '不许', '不准', '拒绝', '收回',
+  '不行', '不可以', '不好', '不能', '不能发', '不发', '不要', '不用', '不必', '不太', '不了', '先别', '暂不',
+  '别发', '别给', '别删', '别做', '别弄', '别了', '别吧', '算了', '不给', '不许', '不准', '拒绝', '收回', '个屁', '才不', '先等等', '等等再',
 ];
 const DENY_EXACT = new Set(['别', '不']);
-const DENY_ENGLISH = ['no', 'nope', 'stop', 'cancel'];
+const DENY_ENGLISH = ['no', 'nope', 'nah', 'not', 'dont', "don't", 'never', 'stop', 'cancel', 'wait', 'hold', 'deny', 'reject', 'refuse'];
 
 const DELEGATE_WORDS = [
   '随便你', '随你', '你看着办', '你定', '你决定', '你说了算', '看你', '你拿主意', '你自己决定', '随意',
@@ -187,7 +204,10 @@ const DELEGATE_WORDS = [
 ];
 
 function hasEnglishWord(raw: string, words: readonly string[]): boolean {
-  return words.some((word) => new RegExp(`(?:^|[^a-z])${word}(?:$|[^a-z])`, 'i').test(raw));
+  return words.some((word) => {
+    const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?:^|[^a-z'])${escaped}(?:$|[^a-z'])`, 'i').test(raw);
+  });
 }
 
 export function classifyOwnerReply(text: string): OwnerReply | null {
@@ -198,8 +218,9 @@ export function classifyOwnerReply(text: string): OwnerReply | null {
   if (!flat) return null;
   // 太长的当普通聊天，不碰审批（避免"我觉得可以但……"误判成同意）
   if (flat.length > 24) return null;
-  // 问句一律不当成决定：「你觉得可以吗」「能发吗」
-  if (/[吗么呢]$/.test(flat) || /[?？]$/.test(raw)) return null;
+  // 问句一律不当成决定：「你觉得可以吗」「能发吗」「可以不」（明确拒绝词如「暂不」「才不」除外）
+  if (/[吗么呢不]$/.test(flat) && flat !== '不' && !DENY_PHRASES.includes(flat)) return null;
+  if (/[?？]$/.test(raw)) return null;
 
   if (DELEGATE_WORDS.some((word) => flat.includes(word.replace(/\s+/g, '')))) return 'delegate';
 

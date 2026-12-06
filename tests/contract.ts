@@ -4,11 +4,14 @@
  * 跑法：npx tsx tests/contract.ts
  */
 
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { TELEGRAM } from '../src/definition.ts';
 
+const tempDataDir = mkdtempSync(join(tmpdir(), 'tg-contract-'));
 const ctx = {
   id: 'telegram',
   cfg: TELEGRAM.defaults() as any,
@@ -16,13 +19,15 @@ const ctx = {
   botName: 'probe',
   botDir: process.cwd(),
   packageDir: process.cwd(),
-  dataDir: process.env.TEMP ?? '.',
+  dataDir: tempDataDir,
   repoRoot: process.cwd(),
   secret: () => '',
   storeSecret: () => {},
   persist: () => {},
   restart: async () => {},
 };
+
+try {
 
 const world = TELEGRAM.create(ctx as any);
 const ui = world.webUi?.('zh');
@@ -83,3 +88,6 @@ for (const name of names) {
 }
 
 console.log('\nCONTRACT OK');
+} finally {
+  rmSync(tempDataDir, { recursive: true, force: true });
+}

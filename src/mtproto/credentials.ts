@@ -47,9 +47,13 @@ export type ResolveResult =
   | { ok: true; value: Credentials }
   | { ok: false; error: string; detail?: string };
 
+const MAX_API_ID = 0x7fffffff;
+
 function parseId(raw: unknown): number {
   const n = typeof raw === 'number' ? raw : Number(String(raw ?? '').trim());
-  return Number.isFinite(n) ? Math.trunc(n) : 0;
+  if (!Number.isFinite(n)) return 0;
+  const i = Math.trunc(n);
+  return i > 0 && i <= MAX_API_ID ? i : 0;
 }
 
 function looksLikeHash(v: string): boolean {

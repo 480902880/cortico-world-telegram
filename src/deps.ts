@@ -11,8 +11,8 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export interface DepsStatus {
@@ -202,19 +202,7 @@ export class DepsInstaller {
   private async run(): Promise<void> {
     const distReady = existsSync(join(this.packageDir, 'dist', 'webui.js'));
     try {
-      try {
-        await this.exec(this.installArgs(distReady), 'install', this.packageDir);
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        // 市场装的包可能落在包管理器的只读目录里：改在上层 node_modules 装（Node 会向上找）
-        if (/EACCES|EPERM|permission|denied|EROFS/i.test(reason)) {
-          const parent = dirname(this.packageDir);
-          this.push(`本包目录不可写，改在 ${parent} 安装（Node 会向上查找依赖）`);
-          await this.exec(this.installArgs(distReady), 'install', parent);
-        } else {
-          throw error;
-        }
-      }
+      await this.exec(this.installArgs(distReady), 'install', this.packageDir);
 
       this.progress.phase = 'build';
       if (existsSync(join(this.packageDir, 'dist', 'webui.js'))) {
@@ -287,7 +275,7 @@ export class DepsInstaller {
           shell: useShell,
           windowsHide: true,
           env: {
-            ...process.env,
+            ...sanitizedInstallEnv(process.env),
             ...manager.env,
             npm_config_loglevel: 'warn',
             // 只在"确实只要运行依赖"时才压 NODE_ENV；
@@ -300,14 +288,34 @@ export class DepsInstaller {
         return;
       }
       this.child = child;
+      let settled = false;
+      const timeout = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          child.kill();
+        } catch {
+          // 忽略
+        }
+        reject(new Error(`${manager.label} ${args.join(' ')} 执行超时（>5 分钟）`));
+      }, 5 * 60_000);
+      timeout.unref?.();
       child.stdout?.on('data', (chunk: Buffer) => this.push(chunk.toString()));
       child.stderr?.on('data', (chunk: Buffer) => {
         const text = chunk.toString();
         this.push(text);
         if (errLines.length < 12) errLines.push(text.trim());
       });
-      child.on('error', (error) => reject(new Error(`依赖安装启动失败：${error.message}`)));
+      child.on('error', (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        reject(new Error(`依赖安装启动失败：${error.message}`));
+      });
       child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
         if (code === 0) resolve();
         else {
           const tail = errLines.filter(Boolean).slice(-2).join(' | ').slice(0, 200);
@@ -349,14 +357,29 @@ export function bundledPnpmCandidates(execPath = process.execPath): string[] {
   return roots.map((root) => join(root, 'node_modules', 'pnpm', 'bin', 'pnpm.cjs'));
 }
 
-/** 找系统 PATH 里的某个可执行文件（不做 shell 调用，纯文件判断 + PATH 扫描）。 */
+/** 过滤宿主环境变量中的敏感凭据（TG_API_*、*_KEY、*_SECRET、*_TOKEN、*_PASSWORD），避免泄露给第三方安装脚本。 */
+function sanitizedInstallEnv(env: NodeJS.ProcessEnv): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (/^(TG_API_|.*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|AUTH_KEY))/i.test(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+/** 找系统 PATH 里的某个可执行文件（不做 shell 调用，纯绝对路径 + 文件判断）。 */
 function findOnPath(name: string): string | null {
   const exts = process.platform === 'win32' ? ['.cmd', '.exe', ''] : [''];
   const dirs = (process.env.PATH ?? '').split(process.platform === 'win32' ? ';' : ':').filter(Boolean);
   for (const dir of dirs) {
+    if (!isAbsolute(dir)) continue;
     for (const ext of exts) {
       const full = join(dir, `${name}${ext}`);
-      if (existsSync(full)) return full;
+      try {
+        if (existsSync(full) && statSync(full).isFile()) return full;
+      } catch {
+        // 忽略无权限条目
+      }
     }
   }
   return null;

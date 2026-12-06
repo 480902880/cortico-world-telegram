@@ -47,6 +47,9 @@ try {
       ['C:\\Windows', 'Windows 目录'],
       ['C:\\Windows\\System32', 'System32'],
       [process.env.USERPROFILE ?? '', '用户主目录'],
+      [process.platform === 'win32' ? 'C:\\Users' : '/home', '用户主目录父级'],
+      ['\\\\localhost\\C$\\Windows', 'UNC 管理共享'],
+      ['\\\\server\\share', 'UNC 共享根'],
       ['', '空'],
       ['relative\\dir', '相对路径'],
     ];

@@ -10,9 +10,20 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { basename, extname, join, resolve } from 'node:path';
+import { basename, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Logger, StoragePart, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
+import type {
+  EventEnvelope,
+  IncompleteTurnContext,
+  Logger,
+  OutputTap,
+  RunPhase,
+  StoragePart,
+  ToolDef,
+  World,
+  WorldHost,
+  WorldWebUiDecl,
+} from 'cortico/core/types.ts';
 import type { Language } from 'cortico/core/language.ts';
 import type { WorldContext } from 'cortico/world.ts';
 
@@ -25,6 +36,7 @@ import { ensureLib, libInfo, libLoadError, libReady, LIB_MISSING_HINT } from './
 import { GAP_CHECK_INTERVAL_MS, selectFreshMessages } from './inbound/catchup.ts';
 import { formatQuoteMark } from './inbound/quote.ts';
 import { formatFlags, formatMedia, formatReactions } from './inbound/render.ts';
+import { AutoRescueTracker, type RescueCandidate } from './inbound/rescue.ts';
 import { DEFAULT_GROUP_TRIGGER, shouldWakeForGroup, type GroupTriggerMode } from './inbound/trigger.ts';
 import { DepsInstaller, probeDeps, resolvePackageRoot } from './deps.ts';
 import { NotifyGate } from './owner.ts';
@@ -40,9 +52,9 @@ const VIEWABLE_STICKER = /\.(png|jpe?g|webp|gif)$/i;
 import { cacheStats, clearMediaDir, humanSize, pruneMediaDir } from './media/cache.ts';
 import { composeMergedMeta, composeMergedText, shouldBuffer, shouldFlush } from './inbound/merge.ts';
 import type { MergePolicy } from './inbound/merge.ts';
-import { normalizeStickerShortName, pickSticker } from './mtproto/client.ts';
+import { isChannelId, normalizeStickerShortName, pickSticker } from './mtproto/client.ts';
 import { isBlobHandle, resolveLocalFile, storeBlob } from './media/source.ts';
-import { ffmpegAvailable } from './media/voice.ts';
+import { ffmpegAvailable, isAudioFilePath } from './media/voice.ts';
 import type { AuthStatus, ChatActionKind, ChatRef, ConnectionState, Msg, ReactionUpdate, SentRef } from './mtproto/port.ts';
 import { InstanceLock, SessionStore, StateStore } from './mtproto/session-store.ts';
 import {
@@ -67,7 +79,7 @@ import {
   type ResourceKind,
 } from './resources.ts';
 import { checkResourceDir, dirSizeHint } from './resources-guard.ts';
-import { TELEGRAM_TOOL_DECLS, createTools, withAudit, type OpOutcome } from './tools.ts';
+import { TELEGRAM_TOOL_DECLS, createTools, selectActiveTools, withAudit, type OpOutcome } from './tools.ts';
 import { createPanel, type PanelDeps, type PanelStatus } from './webui/server.ts';
 
 const ENV_PROMPT_PATH = fileURLToPath(new URL('./prompt/ENV_PROMPT.md', import.meta.url));
@@ -98,12 +110,15 @@ export class TelegramWorld implements World {
   private readonly stickerTags: StickerTagStore;
   private readonly depsInstaller: DepsInstaller;
   private readonly notifyGate = new NotifyGate();
+  /** 方案 4：代码级硬兜底状态机（纯 TG 唤醒且漏调工具直接吐正文时，自动补发回原 TG 会话）。 */
+  private readonly rescue = new AutoRescueTracker('telegram');
   /** S-11：审计日志（默认关，见 cfg.auditLog）。 */
   private readonly audit: AuditLog;
   /** 真正的扩展包根目录（不是 ctx.packageDir）。 */
   private readonly packageRoot: string;
   private lastError?: string;
   private needsRestart = false;
+  private stopping = false;
 
   constructor(private readonly ctx: WorldContext<TelegramConfigSection>) {
     this.sessionStore = new SessionStore(ctx.dataDir);
@@ -145,8 +160,11 @@ export class TelegramWorld implements World {
   // ── 生命周期 ──────────────────────────────────────────
 
   async start(host: WorldHost): Promise<void> {
+    this.stopping = false;
+    this.lastError = undefined;
     this.host = host;
     this.log = host.log.child('telegram');
+    this.rescue.syncCursor(this.readLatestCursor());
 
     const held = this.lock.acquire();
     if (held) {
@@ -190,6 +208,8 @@ export class TelegramWorld implements World {
         log: this.log,
         onReconnect: () => { void this.runCatchUp('reconnect'); },
         onRevoked: (detail) => {
+          this.stopPresenceTimer();
+          this.rescue.reset(this.readLatestCursor());
           this.lastError = detail;
           this.auth?.markRevoked(detail);
           this.log.warn('会话被其他设备终止，已停止重连并清除本地 session', { detail });
@@ -249,17 +269,22 @@ export class TelegramWorld implements World {
   /** 在线状态定时器（只有 onlineWhileRunning 才会启动）。 */
   private presenceTimer?: ReturnType<typeof setInterval>;
 
+  private stopPresenceTimer(): void {
+    if (this.presenceTimer) {
+      clearInterval(this.presenceTimer);
+      this.presenceTimer = undefined;
+    }
+  }
+
   /**
    * 按配置维持在线状态。
    * `silent`（默认）= 一次都不调 `account.updateStatus`，你的手机/桌面该怎样还怎样。
    */
   private applyPresence(): void {
-    if (this.presenceTimer) {
-      clearInterval(this.presenceTimer);
-      this.presenceTimer = undefined;
-    }
+    this.stopPresenceTimer();
     if (this.cfg.presence !== 'onlineWhileRunning') return;
     const beat = (): void => {
+      if (this.stopping || this.auth?.status().step !== 'authorized') return;
       void this.client?.setOnline(true).catch((error: unknown) => {
         this.log.debug('上报在线状态失败（忽略）', { reason: errText(error) });
       });
@@ -280,30 +305,51 @@ export class TelegramWorld implements World {
   }
 
   async stop(): Promise<void> {
+    this.stopping = true;
+    this.depsInstaller.stop();
     if (this.presenceTimer) {
-      clearInterval(this.presenceTimer);
-      this.presenceTimer = undefined;
+      this.stopPresenceTimer();
       // 只把这条连接标记为离线；你手机/桌面该怎样还怎样（设 1.5s 超时避免卡住停机）
+      let offlineTimer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
         this.client?.setOnline(false).catch(() => undefined),
-        new Promise((resolve) => setTimeout(resolve, 1500)),
+        new Promise<void>((resolve) => {
+          offlineTimer = setTimeout(resolve, 1500);
+          offlineTimer.unref?.();
+        }),
       ]);
+      if (offlineTimer) clearTimeout(offlineTimer);
     }
     if (this.gapTimer) {
       clearInterval(this.gapTimer);
       this.gapTimer = undefined;
     }
-    // 停机前把缓冲的批次推出去并等待完成，别把攒着的消息丢了
-    await this.flushAllMerged();
-    // 状态游标是攒批写盘的：停机前必须落盘，否则最近 1 秒的进度会丢
     try {
-      await this.stateStore.close();
-    } catch (error) {
-      this.log.warn('状态落盘失败', { reason: errText(error) });
+      // 先断开客户端停止新消息进入，再刷新待合并批次和状态盘，杜绝停机竞态重开定时器
+      await this.client?.disconnect();
+    } catch {
+      // 断开失败不影响本地清理
     }
     try {
-      await this.client?.disconnect();
+      await this.flushAllMerged();
+      await this.stateStore.close();
+    } catch (error) {
+      this.log.warn('停机落盘失败', { reason: errText(error) });
     } finally {
+      this.approvals.clear();
+      this.rescue.reset(this.readLatestCursor());
+      this.seen.clear();
+      this.ownMessageIds.clear();
+      this.quoteCache.clear();
+      this.quoteOutCache.clear();
+      this.botChatCache.clear();
+      this.envCache = undefined;
+      this.convCache = undefined;
+      this.contactsCache = undefined;
+      this.installedStickersCache = undefined;
+      this.hasFfmpegCached = false;
+      this.hasLocalStickersCached = false;
+      this.host = undefined;
       this.client = undefined;
       this.auth = undefined;
       this.credentials = undefined;
@@ -380,8 +426,152 @@ export class TelegramWorld implements World {
     return checks;
   }
 
-  onTurnEnded(): void {
-    // P0 没有草稿门（replyMode=direct），无需清理暂态
+  /** 读取事件库当前最新游标（精简测试桩没有 store.latestCursor 时返回 0）。 */
+  private readLatestCursor(): number {
+    const fn = this.host?.store?.latestCursor;
+    if (typeof fn !== 'function') return 0;
+    try {
+      const n = Number(fn.call(this.host?.store));
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** 方案 4 是否处于启用且可工作态。 */
+  private isRescueActive(): boolean {
+    return Boolean(this.host && !this.stopping && this.cfg.autoRescueReply !== false);
+  }
+
+  /**
+   * 方案 4（代码级硬兜底）：向 Cortico 主 session 注册稳定的门控输出流旁路接收器。
+   * 即使宿主在 start() 前或开关关闭时只抓取一次 outputTap()，后续热开启也能立即生效；
+   * 关闭期间回调全空转且 externalizes 恒为 false，不修改主循环语义。
+   */
+  outputTap(): OutputTap {
+    const inner = this.rescue.createTap();
+    return {
+      onEvent: (event) => {
+        if (!this.isRescueActive()) return;
+        inner.onEvent(event);
+      },
+      externalizes: () => false,
+      onRoundEnd: () => {
+        if (!this.isRescueActive()) return;
+        inner.onRoundEnd?.();
+      },
+      onAbort: (reason) => {
+        if (!this.isRescueActive()) return;
+        inner.onAbort?.(reason);
+      },
+    };
+  }
+
+  onEventsSettled(events: readonly EventEnvelope[], outcome: 'delivered' | 'discarded'): void {
+    if (!this.isRescueActive()) {
+      this.rescue.reset(this.readLatestCursor());
+      return;
+    }
+    this.rescue.onEventsSettled(events, outcome, this.host?.store);
+  }
+
+  onRunPhase(phase: RunPhase): void {
+    if (!this.isRescueActive()) {
+      this.rescue.reset(this.readLatestCursor());
+      return;
+    }
+    this.rescue.onRunPhase(phase, this.host?.store);
+  }
+
+  onHandoffEnded(): void {
+    this.rescue.reset(this.readLatestCursor());
+  }
+
+  onTurnEnded(context?: IncompleteTurnContext): void {
+    if (!this.isRescueActive()) {
+      this.rescue.reset(this.readLatestCursor());
+      return;
+    }
+    const candidate = this.rescue.onTurnEnded(context, this.host?.store);
+    if (candidate) {
+      void this.executeAutoRescue(candidate);
+    }
+  }
+
+  /**
+   * 当模型在纯 TG 唤醒回合里漏调任何发送/结束工具、直接把回复正文写到主 session 时，
+   * 在满足全部白名单与权限约束的前提下自动补发回原 Telegram 会话。
+   */
+  private async executeAutoRescue(candidate: RescueCandidate): Promise<void> {
+    if (!this.isRescueActive()) return;
+    if (!this.client || this.auth?.status().step !== 'authorized') return;
+
+    const chat: ChatRef = { id: candidate.chatId, kind: candidate.chatKind };
+    if (!this.isWatchedChat(chat)) return;
+
+    try {
+      this.assertCanReach(chat);
+      const policy = await this.checkPolicy(chat, 'text');
+      if (policy.verdict !== 'allow') return;
+      // checkPolicy 可能触发异步 RPC，等待期间若已停机、登出或关闭开关则中止补发
+      if (!this.isRescueActive() || !this.client || this.auth?.status().step !== 'authorized') return;
+
+      const sendOpts = {
+        ...(candidate.chatKind === 'group' && candidate.replyToId ? { replyToId: candidate.replyToId } : {}),
+        ...(candidate.topicId ? { topicId: candidate.topicId } : {}),
+      };
+      const sent = await this.client.sendText(chat, candidate.text, sendOpts);
+      if (this.stopping) return;
+      const ids = sent.messageIds?.length ? sent.messageIds : [sent.messageId];
+      for (const id of ids) this.rememberOwnId(chat.id, id);
+      const maxId = ids.reduce((max, id) => (id > max ? id : max), 0);
+      if (maxId > 0) this.stateStore.bump(chat.id, maxId, Date.now());
+
+      this.log.warn('检测到模型未调用 TG 发送工具直接输出正文，已自动补发回 Telegram', {
+        chatId: chat.id,
+        chatKind: chat.kind,
+        topicId: candidate.topicId ?? null,
+        messageId: sent.messageId,
+        chars: candidate.text.length,
+      });
+
+      this.audit.write({
+        tool: 'telegram_auto_rescue',
+        result: 'done',
+        chatId: String(chat.id),
+        outcome: `[auto-rescued #${sent.messageId} → ${this.chatLabel(chat)}] ${truncate(candidate.text, 120)}`,
+      });
+
+      // watchSelf='off' 时 MTProto 自发回声会被忽略，补一条静默归档让模型下轮上下文知道已代发
+      if (this.cfg.watchSelf === 'off') {
+        await this.push(
+          {
+            type: 'telegram.self',
+            text: `[自动代发回 TG ${this.chatLabel(chat)}] 已将上轮漏调工具的正文补发至 Telegram（#${sent.messageId}）；后续回复请直接调用 telegram_send_message`,
+            meta: {
+              platform: 'telegram',
+              chat_id: chat.id,
+              chat_kind: chat.kind,
+              message_id: sent.messageId,
+              ...(candidate.topicId ? { topic_id: candidate.topicId } : {}),
+              auto_rescued: true,
+            },
+            senderKey: `chat:${chat.id}`,
+            ts: new Date().toISOString(),
+          },
+          { deliver: false },
+        );
+      }
+    } catch (error) {
+      const reason = errText(error);
+      this.log.warn('自动补发回 Telegram 失败', { chatId: chat.id, reason });
+      this.audit.write({
+        tool: 'telegram_auto_rescue',
+        result: 'failed',
+        chatId: String(chat.id),
+        outcome: reason,
+      });
+    }
   }
 
   // ── 入站 ──────────────────────────────────────────────
@@ -403,6 +593,22 @@ export class TelegramWorld implements World {
     return false;
   }
 
+  /** 检查某个会话是否同时开启了类型监听开关且在白名单内。 */
+  private isWatchedChat(chat: ChatRef, senderId?: number): boolean {
+    const cfg = this.cfg;
+    if (chat.kind === 'user') {
+      if (!cfg.watchPrivate) return false;
+      const allow = enabledIds(cfg.allowUsers);
+      return allow.has(chat.id) || (senderId !== undefined && allow.has(senderId));
+    }
+    if (chat.kind === 'channel') {
+      if (!cfg.watchChannel) return false;
+    } else if (!cfg.watchGroup) {
+      return false;
+    }
+    return enabledIds(cfg.allowChats).has(chat.id);
+  }
+
   /** 仅对白名单/审批人会话推进 lastSeenId，防止 10 分钟补课重放旧审批回复或自发消息。 */
   private bumpCursorIfWatched(msg: Msg): void {
     if (msg.id <= 0) return;
@@ -412,48 +618,54 @@ export class TelegramWorld implements World {
   }
 
   private async handleMessage(msg: Msg, opts: { catchUp?: boolean } = {}): Promise<void> {
+    if (this.stopping) return;
     const host = this.host;
     if (!host) return;
     if (this.isDuplicate(msg)) return;
 
-    // `!ok` / `!no` / `!list` 由真人发来，属于控制指令：不进 Agent、不唤醒模型
+    // `!ok` / `!no` / `!list` 由真人发来，属于控制指令：不进 Agent、不唤醒模型（补课历史不触发）
     if (!msg.out) {
-      const command = parseApprovalCommand(msg.text);
-      if (command && this.isApproverMessage(msg)) {
-        this.bumpCursorIfWatched(msg);
-        await this.handleApprovalCommand(command, msg);
-        return;
-      }
-      // 白话回复也算：主人在私聊里回「可以 / 不行 / 随便你」就处理最近一条待批准
-      // 补课捞出的历史消息绝不用于触发当前待审批（避免旧回复误批新请求）
-      if (!opts.catchUp && this.isApproverMessage(msg) && this.approvals.size() > 0) {
-        const reply = classifyOwnerReply(msg.text);
-        if (reply) {
+      if (!opts.catchUp) {
+        const command = parseApprovalCommand(msg.text);
+        if (command && this.isApproverMessage(msg)) {
           this.bumpCursorIfWatched(msg);
-          await this.handleOwnerReply(reply, msg);
+          await this.handleApprovalCommand(command, msg);
           return;
+        }
+        // 白话回复也算：主人在私聊里回「可以 / 不行 / 随便你」就处理待批准请求
+        if (this.isApproverMessage(msg) && this.approvals.size() > 0) {
+          const reply = classifyOwnerReply(msg.text);
+          if (reply) {
+            this.bumpCursorIfWatched(msg);
+            await this.handleOwnerReply(reply, msg);
+            return;
+          }
         }
       }
     }
 
     const cfg = this.cfg;
 
-    // 自己账号发出的：本插件发的 / Desktop、手机发的，都走这里
+    // 自己账号发出的：严格受监听开关与白名单约束，绝不把名单外私人聊天写进事件库或 state.json
     if (msg.viaClient || msg.out) {
+      const watched = this.isWatchedChat({ id: msg.chatId, kind: msg.chatKind });
+      if (!watched) return;
       this.rememberOwnId(msg.chatId, msg.id);
       this.bumpCursorIfWatched(msg);
       if (cfg.watchSelf === 'off') return;
-      if (cfg.watchSelf === 'record') {
+      // 本客户端自己刚发出的消息绝不在 echo 模式下二次唤醒模型（避免无限自言自语死循环）
+      if (cfg.watchSelf === 'record' || msg.viaClient) {
         await this.push(mkEvent('telegram.self', msg, this.render(msg), this.renderMeta(msg, opts)), { deliver: false });
         return;
       }
-      // echo：当外部消息投递（可能自己跟自己聊起来）
-      await this.push(mkEvent('telegram.self', msg, this.render(msg), this.renderMeta(msg, opts)), { trigger: 'flush' });
+      // echo：手机/Desktop 上发的消息当外部消息投递
+      const echoed = this.appendRouteHint(this.render(msg), msg.chatId, msg.topicId);
+      await this.push(mkEvent('telegram.self', msg, echoed, this.renderMeta(msg, opts)), { trigger: 'flush' });
       return;
     }
 
     let gate = this.gate(msg);
-    // 重启前很久发出、已超出持久化窗口的旧消息被回复时，若群触发关心回复则回查一次原消息是否 out=true
+    // 重启前很久发出、已超出持久化窗口的旧消息被回复时，若群触发关心回复则回查一次原消息是否 out=true（带缓存防 RPC 风暴）
     if (
       !gate.ok
       && gate.archiveOnly
@@ -461,15 +673,19 @@ export class TelegramWorld implements World {
       && (this.cfg.groupTrigger ?? DEFAULT_GROUP_TRIGGER) === 'mention_or_reply'
       && !this.isOwnMessageId(msg.chatId, msg.replyToId)
     ) {
-      const quoted = await this.fetchQuotedMessage(msg);
-      if (quoted?.out) {
+      const key = `${msg.chatId}:${msg.replyToId}`;
+      let isOut = this.quoteOutCache.get(key);
+      if (isOut === undefined) {
+        const quoted = await this.fetchQuotedMessage(msg);
+        isOut = quoted?.out === true;
+      }
+      if (isOut) {
         this.rememberOwnId(msg.chatId, msg.replyToId);
         gate = this.gate(msg);
       }
     }
     if (!gate.ok) {
-      // 白名单群未命中触发条件的消息：静默归档（不下载媒体、不唤醒模型）并推进游标，
-      // 既保留群聊上下文，又避免 10 分钟后补课反复捞取
+      // 白名单群未命中触发条件的消息：静默归档（不下载媒体、不唤醒模型、不加路由锚点）并推进游标
       this.bumpCursorIfWatched(msg);
       if (gate.archiveOnly) {
         await this.push(
@@ -482,7 +698,6 @@ export class TelegramWorld implements World {
     }
     const blobs = await this.mediaBlobs(msg);
     await this.deliver(msg, gate.trigger, opts, blobs);
-    this.stateStore.bump(msg.chatId, msg.id, Date.now());
     // 自动标已读（默认关）：开了才会消掉你手机/桌面上的红点
     if (this.cfg.autoMarkRead) {
       try {
@@ -495,7 +710,9 @@ export class TelegramWorld implements World {
 
   // ── 合并窗口 ──────────────────────────────────────────
 
-  private readonly mergePending = new Map<number, {
+  private readonly mergePending = new Map<string, {
+    chatId: number;
+    topicId?: number;
     items: Array<{ text: string; meta: Record<string, unknown>; blobs: Array<{ bytes: Uint8Array; mime: string; name: string; fallbackText: string }> }>;
     firstAt: number;
     lastAt: number;
@@ -513,7 +730,7 @@ export class TelegramWorld implements World {
   }
 
   /**
-   * 投递一条已通过 gate 的消息：窗口内攒批，到点合成一条事件；窗口为 0 就直投。
+   * 投递一条已通过 gate 的消息：窗口内按 (chatId, topicId) 攒批，到点合成一条事件；窗口为 0 就直投。
    * 补课（catchUp）不攒批——那是恢复，攒起来只会整段灌进上下文。
    */
   private async deliver(
@@ -528,11 +745,16 @@ export class TelegramWorld implements World {
     const meta = this.renderMeta(msg, opts);
 
     if (opts.catchUp || !shouldBuffer(policy)) {
-      await this.push(mkEvent('telegram.message', msg, text, meta), { trigger }, blobs);
+      const deliveredText = this.appendRouteHint(text, msg.chatId, msg.topicId, {
+        expressive: true,
+        incomingVoice: msg.media?.kind === 'voice',
+      });
+      await this.push(mkEvent('telegram.message', msg, deliveredText, meta), { trigger }, blobs);
+      this.stateStore.bump(msg.chatId, msg.id, Date.now());
       return;
     }
 
-    const key = msg.chatId;
+    const key = `${msg.chatId}:${msg.topicId ?? 0}`;
     const now = Date.now();
     const existing = this.mergePending.get(key);
     if (existing) {
@@ -549,26 +771,33 @@ export class TelegramWorld implements World {
       return;
     }
 
-    this.mergePending.set(key, { items: [{ text, meta, blobs }], firstAt: now, lastAt: now, trigger });
+    this.mergePending.set(key, {
+      chatId: msg.chatId,
+      ...(msg.topicId ? { topicId: msg.topicId } : {}),
+      items: [{ text, meta, blobs }],
+      firstAt: now,
+      lastAt: now,
+      trigger,
+    });
     this.armTimer(key, policy);
   }
 
-  private armTimer(chatId: number, policy: MergePolicy): void {
-    const entry = this.mergePending.get(chatId);
+  private armTimer(mergeKey: string, policy: MergePolicy): void {
+    const entry = this.mergePending.get(mergeKey);
     if (!entry) return;
     const now = Date.now();
     const linger = Math.max(0, policy.windowMs - (now - entry.lastAt));
     // 受 maxAgeMs 约束：绝不让单批等待时间突破上限
     const maxRemain = policy.maxAgeMs > 0 ? Math.max(0, policy.maxAgeMs - (now - entry.firstAt)) : linger;
     const delay = Math.min(linger, maxRemain);
-    entry.timer = setTimeout(() => { void this.flushMerged(chatId); }, delay);
+    entry.timer = setTimeout(() => { void this.flushMerged(mergeKey); }, delay);
     entry.timer.unref?.();
   }
 
   /** 已知的机器人会话（探测一次后缓存，避免每次调用都打 RPC；有容量上限）。 */
   private readonly botChatCache = new Map<number, boolean>();
 
-  /** 判断某个私聊是不是 TG 机器人账号。 */
+  /** 判断某个私聊是不是 TG 机器人账号；瞬时 RPC 失败时按保守（fail-closed）返回 true 且不写缓存。 */
   private async isBotChat(chat: ChatRef): Promise<boolean> {
     if (chat.kind !== 'user') return false;
     if (typeof chat.bot === 'boolean') return chat.bot;
@@ -584,8 +813,8 @@ export class TelegramWorld implements World {
       }
       return isBot;
     } catch {
-      // 查不到就当真人处理（放宽，不是拒绝）
-      return false;
+      // 瞬时查不到时不放宽文件/危险操作（也不写入缓存，下次会重新查）
+      return true;
     }
   }
 
@@ -627,11 +856,11 @@ export class TelegramWorld implements World {
     }
   }
 
-  /** 这个路径是否位于「唱歌目录」内（唱歌算表演，不算外发文件）。 */
+  /** 这个路径是否位于「唱歌目录」内且为真实音频文件（唱歌算表演，不算外发文件）。 */
   private isSongDirPath(path: string): boolean {
     const dir = this.resourceDirs().song;
     if (!dir) return false;
-    return isPathInside(path, dir) && realPathPrefix(path) !== realPathPrefix(dir);
+    return isAudioFilePath(path) && isPathInside(path, dir) && realPathPrefix(path) !== realPathPrefix(dir);
   }
 
   /** 发消息前的统一闸门：被 PEER_FLOOD 罚站时只放行白名单会话。 */
@@ -642,46 +871,57 @@ export class TelegramWorld implements World {
     if (!check.ok) throw new Error(`[limited] ${check.reason}`);
   }
 
-  /** 通知收件地址：`ownerUserIds` 优先，否则用面板填的单个 ID。**不用于放行**。 */
+  /** 通知收件地址：合并去重 ownerUserIds 与面板填的 ownerUserId，避免旧配置数组静默遮蔽面板改动。 */
   private ownerIds(): number[] {
-    const list = (this.cfg.ownerUserIds ?? []).filter((id) => Number.isFinite(id) && id > 0);
-    if (list.length) return list;
+    const out = new Set<number>();
+    for (const id of this.cfg.ownerUserIds ?? []) {
+      if (Number.isFinite(id) && id > 0) out.add(id);
+    }
     const single = Number(this.cfg.ownerUserId);
-    return Number.isFinite(single) && single > 0 ? [single] : [];
+    if (Number.isFinite(single) && single > 0) out.add(single);
+    return [...out];
   }
 
-  private async flushMerged(chatId: number): Promise<void> {
-    const entry = this.mergePending.get(chatId);
+  private async flushMerged(mergeKey: string): Promise<void> {
+    const entry = this.mergePending.get(mergeKey);
     if (!entry) return;
-    this.mergePending.delete(chatId);
+    this.mergePending.delete(mergeKey);
     if (entry.timer) clearTimeout(entry.timer);
 
     const last = entry.items[entry.items.length - 1];
     if (!last) return;
-    const text = composeMergedText(entry.items.map((item) => item.text));
+    const body = composeMergedText(entry.items.map((item) => item.text));
+    const hasIncomingVoice = entry.items.some((item) => item.meta.media_kind === 'voice');
+    const text = this.appendRouteHint(body, entry.chatId, entry.topicId, {
+      expressive: true,
+      incomingVoice: hasIncomingVoice,
+    });
     const ids = entry.items
       .map((item) => Number(item.meta.message_id ?? 0))
       .filter((id) => id > 0);
     const meta = composeMergedMeta(last.meta, ids, entry.items.length);
     const blobs = entry.items.flatMap((item) => item.blobs);
+    const maxId = ids.length ? Math.max(...ids) : 0;
     const lastMsg: Msg = {
-      chatId,
+      chatId: entry.chatId,
       chatKind: (last.meta.chat_kind as Msg['chatKind']) ?? 'user',
       id: ids[ids.length - 1] ?? 0,
       date: Math.floor(entry.lastAt / 1000),
       text,
       out: false,
+      ...(entry.topicId ? { topicId: entry.topicId } : {}),
     };
 
     if (entry.items.length > 1) {
-      this.log.debug('合并投递', { chatId, merged: entry.items.length, chars: text.length });
+      this.log.debug('合并投递', { chatId: entry.chatId, merged: entry.items.length, chars: text.length });
     }
     await this.push(mkEvent('telegram.message', lastMsg, text, meta), { trigger: entry.trigger }, blobs);
+    if (maxId > 0) this.stateStore.bump(entry.chatId, maxId, Date.now());
   }
 
   /** 停机/重启前把缓冲的批次推出去，别丢消息。 */
   private async flushAllMerged(): Promise<void> {
-    await Promise.all([...this.mergePending.keys()].map((chatId) => this.flushMerged(chatId)));
+    await Promise.all([...this.mergePending.keys()].map((key) => this.flushMerged(key)));
   }
 
   /** 媒体缓存清理：启动时清一次，之后每小时最多一次（清理是维护动作，不该拖慢消息）。 */
@@ -847,9 +1087,7 @@ export class TelegramWorld implements World {
     try {
       // 语音条 / 音频：按当前模型实时能力自适应附带（支持音频的模型直听，不支持的直接跳过下载）
       if (kind === 'voice' || kind === 'audio') {
-        const probeMime = mime.startsWith('audio/')
-          ? (mime === 'audio/opus' ? 'audio/ogg' : mime.split(';')[0]!)
-          : (kind === 'voice' ? 'audio/ogg' : 'audio/mpeg');
+        const probeMime = normalizeAudioMime(mime) ?? (kind === 'voice' ? 'audio/ogg' : 'audio/mpeg');
         if (!this.host.modelFacts.accepts(probeMime)) return [];
         if (size > 0 && size > this.cfg.maxMediaBytes) {
           this.log.debug('入站音频体积超过上限，跳过下载', { messageId: msg.id, size, maxBytes: this.cfg.maxMediaBytes });
@@ -857,13 +1095,14 @@ export class TelegramWorld implements World {
         }
         const audio = await this.client.fetchAudio?.(chat, msg.id, this.cfg.maxMediaBytes);
         if (!audio) return [];
-        if (!this.host.modelFacts.accepts(audio.mime)) {
-          this.log.debug('模型不支持这种音频格式，只给文本', { mime: audio.mime });
+        const resolvedMime = normalizeAudioMime(audio.mime) ?? audio.mime;
+        if (!this.host.modelFacts.accepts(resolvedMime)) {
+          this.log.debug('模型不支持这种音频格式，只给文本', { mime: resolvedMime });
           return [];
         }
         return [{
           bytes: audio.bytes,
-          mime: audio.mime,
+          mime: resolvedMime,
           name: audio.name,
           fallbackText: kind === 'voice' ? 'Telegram 语音消息' : 'Telegram 音频',
         }];
@@ -914,9 +1153,12 @@ export class TelegramWorld implements World {
     }
     if (msg.chatKind === 'channel') {
       if (!cfg.watchChannel) return { ok: false, archiveOnly: false, reason: 'watchChannel=false' };
-    } else if (!cfg.watchGroup) {
-      return { ok: false, archiveOnly: false, reason: 'watchGroup=false' };
+      const allow = enabledIds(cfg.allowChats);
+      if (!allow.has(msg.chatId)) return { ok: false, archiveOnly: false, reason: '不在 allowChats' };
+      // 频道广播帖不走群聊 @/回复 规则，开启 watchChannel 且在白名单即按 debounce 投递
+      return { ok: true, trigger: 'debounce' };
     }
+    if (!cfg.watchGroup) return { ok: false, archiveOnly: false, reason: 'watchGroup=false' };
     const allow = enabledIds(cfg.allowChats);
     if (!allow.has(msg.chatId)) return { ok: false, archiveOnly: false, reason: '不在 allowChats' };
 
@@ -963,16 +1205,18 @@ export class TelegramWorld implements World {
    * 满足条件就当一条轻量事件推给宿主，并唤醒模型——这样它才知道"有人对我的话有反应"。
    */
   private async handleReaction(info: ReactionUpdate): Promise<void> {
-    // 只认自己发过的消息 + 白名单里的会话，其它一律当噪音
+    if (this.stopping) return;
+    // 只认自己发过的消息 + 已开启监听且在白名单里的会话，其它一律当噪音
     if (!this.isOwnMessageId(info.chatId, info.messageId)) return;
-    if (!this.isAllowlisted({ id: info.chatId, kind: info.chatKind })) return;
+    if (!this.isWatchedChat({ id: info.chatId, kind: info.chatKind })) return;
 
     const where = info.chatKind === 'user' ? '私聊' : info.chatKind === 'group' ? '群' : '频道';
-    const who = info.userName ?? (info.userId ? `#${info.userId}` : '某人');
+    const who = cleanInline(info.userName) || (info.userId ? `#${info.userId}` : '某人');
     const what = info.emoticons.length ? info.emoticons.join(' ') : '反应';
-    const text = info.removed
+    const baseText = info.removed
       ? `[反应] ${who} 取消了你在${where}里 #${info.messageId} 上的反应`
       : `[反应] ${who} 给你在${where}里 #${info.messageId} 的消息加了 ${what}`;
+    const text = this.appendRouteHint(baseText, info.chatId);
 
     this.log.info('收到表情反应', { chatId: info.chatId, messageId: info.messageId, who, what, removed: info.removed });
 
@@ -982,6 +1226,7 @@ export class TelegramWorld implements World {
         text,
         meta: {
           chat_id: info.chatId,
+          chat_kind: info.chatKind,
           message_id: info.messageId,
           ...(info.userId ? { sender_id: info.userId } : {}),
           emoticons: info.emoticons,
@@ -996,12 +1241,16 @@ export class TelegramWorld implements World {
 
   /** 别人编辑了消息：模型得知道内容变了，否则会一直引用旧说法；群里未命中触发条件时静默归档。 */
   private async handleEdit(msg: Msg): Promise<void> {
+    if (this.stopping) return;
+    const key = `${msg.chatId}:${msg.id}`;
+    this.quoteCache.delete(key);
     // 自己（含 bot 调用 telegram_edit_message）编辑的消息不唤醒模型
     if (msg.out || msg.viaClient) return;
     const gate = this.gate(msg);
     if (!gate.ok && !gate.archiveOnly) return;
     const quote = gate.ok ? await this.quoteOf(msg) : undefined;
-    const text = `[编辑] ${this.render(msg, quote)}`;
+    const body = `[编辑] ${this.render(msg, quote)}`;
+    const text = gate.ok ? this.appendRouteHint(body, msg.chatId, msg.topicId) : body;
     await this.push(
       {
         type: 'telegram.edit',
@@ -1014,11 +1263,20 @@ export class TelegramWorld implements World {
     );
   }
 
-  /** 消息被删除/撤回：正文已经拿不回来，只告诉模型哪些 id 没了。 */
+  /** 消息被删除/撤回：正文已经拿不回来，只告诉模型哪些 id 没了；群/频道非自身消息静默归档不浪费 token。 */
   private async handleDelete(chat: ChatRef, ids: number[]): Promise<void> {
-    if (!this.isAllowlisted(chat)) return;
+    if (this.stopping) return;
+    for (const id of ids) {
+      const key = `${chat.id}:${id}`;
+      this.quoteCache.delete(key);
+      this.quoteOutCache.delete(key);
+    }
+    if (!this.isWatchedChat(chat)) return;
     const list = ids.slice(0, 20).map((id) => `#${id}`).join(' ');
     const more = ids.length > 20 ? ` 等 ${ids.length} 条` : '';
+    const wake = chat.kind === 'user'
+      || (this.cfg.groupTrigger ?? DEFAULT_GROUP_TRIGGER) === 'all'
+      || ids.some((id) => this.isOwnMessageId(chat.id, id));
     await this.push(
       {
         type: 'telegram.delete',
@@ -1027,7 +1285,7 @@ export class TelegramWorld implements World {
         senderKey: `chat:${chat.id}`,
         ts: new Date().toISOString(),
       },
-      { trigger: 'flush' },
+      wake ? { trigger: 'flush' } : { deliver: false },
     );
   }
 
@@ -1058,35 +1316,45 @@ export class TelegramWorld implements World {
 
   /** 引用正文缓存：同一条被引用多次时不重复打 RPC。 */
   private readonly quoteCache = new Map<string, string>();
+  /** 被引用消息是否 out=true 的缓存（含负缓存 false，防群里多人回复同一条非我方消息打爆 getMessage RPC）。 */
+  private readonly quoteOutCache = new Map<string, boolean>();
 
   /**
    * 取被引用那条消息的正文（截断）。
    * 拿不到就返回 undefined——宁可只显示编号，也不要编内容。
    */
-  private cacheQuote(key: string, value: string): void {
+  private cacheQuote(key: string, value: string, out?: boolean): void {
     this.quoteCache.set(key, value);
     while (this.quoteCache.size > 300) {
       const oldest = this.quoteCache.keys().next().value;
       if (oldest === undefined) break;
       this.quoteCache.delete(oldest);
     }
+    if (out !== undefined) {
+      this.quoteOutCache.set(key, out);
+      while (this.quoteOutCache.size > 600) {
+        const oldest = this.quoteOutCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.quoteOutCache.delete(oldest);
+      }
+    }
   }
 
-  /** 拉取被引用消息并顺手写入 quoteCache，供 gate 兜底判定 out=true 与 render 复用。 */
+  /** 拉取被引用消息并顺手写入 quoteCache / quoteOutCache，供 gate 兜底判定 out=true 与 render 复用。 */
   private async fetchQuotedMessage(msg: Msg): Promise<Msg | null> {
     if (!msg.replyToId || !this.client) return null;
     const key = msg.chatId + ':' + msg.replyToId;
     try {
       const quoted = await this.client.getMessage({ id: msg.chatId, kind: msg.chatKind }, msg.replyToId);
       if (!quoted) {
-        this.cacheQuote(key, '');
+        this.cacheQuote(key, '', false);
         return null;
       }
-      const who = quoted.senderName ? quoted.senderName + ': ' : '';
+      const who = quoted.senderName ? cleanInline(quoted.senderName) + ': ' : '';
       const kindNote = quoted.media ? '[' + quoted.media.kind + ']' : '';
       const body = (quoted.text || kindNote).replace(/\s+/g, ' ').trim();
       const value = who + truncate(body, 120);
-      this.cacheQuote(key, value);
+      this.cacheQuote(key, value, quoted.out === true);
       return quoted;
     } catch (error) {
       // 瞬时网络/RPC 错误不永久写死空缓存，下次还能重试
@@ -1105,10 +1373,40 @@ export class TelegramWorld implements World {
     return loaded || undefined;
   }
 
+  /** 方案 1：给唤醒模型的入站 TG 事件就地附加简短路由锚点，防止反代/中转站/弱模型把回复错发到控制台；普通消息附带轻量、按能力启用的贴纸/语音可选提示。 */
+  private appendRouteHint(
+    text: string,
+    chatId: number,
+    topicId?: number,
+    opts: { expressive?: boolean; incomingVoice?: boolean } = {},
+  ): string {
+    if (this.cfg.inboundRouteHint === false) return text;
+    const topicArg = topicId && topicId > 0 ? `, topic=${topicId}` : '';
+    let extra = '';
+    if (opts.expressive) {
+      const hasStickers = this.hasLocalStickersCached
+        || (this.installedStickersCache?.items.length ?? 0) > 0;
+      const canSendVoice = this.hasFfmpegCached || Boolean(this.resourceDirs().voice);
+      const cues: string[] = [];
+      if (hasStickers) cues.push('配合 telegram_send_sticker 贴纸');
+      if (canSendVoice) {
+        cues.push(opts.incomingVoice
+          ? '在环境支持语音生成时用语音条回对方'
+          : '在环境支持语音生成时用语音条');
+      }
+      if (cues.length) {
+        extra = `；合你人设和气氛时也可偶尔${cues.join('或')}（非必需，不强制）`;
+      }
+    }
+    return `${text}\n（↑ 来自 Telegram，直接打字只会发在控制台对方看不到；如需回复请调用 telegram_send_message(to="${chatId}"${topicArg})${extra}，发完直接结束，不要在控制台复述）`;
+  }
 
   private render(msg: Msg, quote?: string): string {
     const where = msg.chatKind === 'user' ? '私聊' : msg.chatKind === 'channel' ? '频道' : '群';
-    const who = msg.senderName ?? (msg.senderId !== undefined ? String(msg.senderId) : '未知');
+    const cleanName = cleanInline(msg.senderName);
+    const who = cleanName
+      ? (msg.chatKind !== 'user' && msg.senderId !== undefined ? `${cleanName}(#${msg.senderId})` : cleanName)
+      : (msg.senderId !== undefined ? String(msg.senderId) : '未知');
     const parts: string[] = [];
     parts.push(msg.text.trim() ? msg.text : '(空)');
     const media = formatMedia(msg.media);
@@ -1146,7 +1444,7 @@ export class TelegramWorld implements World {
   private catchUpRunning = false;
 
   private async runCatchUp(reason: string): Promise<void> {
-    if (!this.cfg.catchUp || this.catchUpRunning) return;
+    if (this.stopping || !this.cfg.catchUp || this.catchUpRunning) return;
     if (this.auth?.status().step !== 'authorized' || !this.client) return;
     this.catchUpRunning = true;
     let delivered = 0;
@@ -1157,7 +1455,7 @@ export class TelegramWorld implements World {
         ...(cfg.watchGroup || cfg.watchChannel
           ? [...enabledIds(cfg.allowChats)].map((id) => ({
               id,
-              kind: (this.client?.knownChatKind?.(id) ?? (id <= -1_000_000_000_000 ? 'channel' : 'group')) as ChatRef['kind'],
+              kind: (this.client?.knownChatKind?.(id) ?? (isChannelId(id) ? 'channel' : 'group')) as ChatRef['kind'],
             }))
           : []),
       ].slice(0, 20);
@@ -1165,7 +1463,7 @@ export class TelegramWorld implements World {
 
       let budget = 200;
       for (const chat of targets) {
-        if (budget <= 0) break;
+        if (this.stopping || budget <= 0) break;
         const cursor = this.stateStore.cursor(chat.id);
         let messages: Msg[] = [];
         try {
@@ -1338,9 +1636,11 @@ export class TelegramWorld implements World {
 
     const ffmpegCmd = cfg.ffmpegPath?.trim() || 'ffmpeg';
     const hasFfmpeg = await ffmpegAvailable(ffmpegCmd);
+    this.hasFfmpegCached = hasFfmpeg;
+    const voiceSendReady = hasFfmpeg || Boolean(dirs.voice);
     const media = [
       `- 图片/视频/音频/文件：收发都支持（统一用 telegram_send_media）；单文件上限 2GB；给模型直看/直听的附件上限 ${Math.round(cfg.maxMediaBytes / 1024 / 1024)}MB。`,
-      `- 发送语音条：${hasFfmpeg ? `可用（ffmpeg=${ffmpegCmd}，发 .wav/.mp3 等音频时设 as_voice=true 会自动转 ogg/opus，直接调 telegram_send_media）` : '本机未检测到可用 ffmpeg（仅支持直接发 .ogg/.opus 语音条，或安装/配置 ffmpegPath）'}`,
+      `- 发送语音条：${hasFfmpeg ? `可用（ffmpeg=${ffmpegCmd}，发 .wav/.mp3 等音频时设 as_voice=true 会自动转 ogg/opus，直接调 telegram_send_media）` : '本机未检测到可用 ffmpeg（仅支持直接发 .ogg/.opus 语音条，或安装/配置 ffmpegPath）'}${voiceSendReady ? '；若当前环境装有 TTS / 语音生成能力且合你人设与气氛，可偶尔用语音条互动（非必需，无语音工具时自然纯文字）' : ''}`,
       canListenAudio
         ? '- 听取语音条：当前模型原生支持音频输入，收到未超限的语音/音频会自动附带给你直接听懂（无需额外转写）。'
         : '- 听取语音条：当前模型不支持音频输入，也没有内置语音转写（ASR）；收到语音时只能看到时长标记与音频文件，无法听清内容，请如实告知对方。',
@@ -1354,6 +1654,10 @@ export class TelegramWorld implements World {
       `- 白名单私聊发文件：${cfg.fileByWhitelisted ?? 'ask'}（群 / 频道 / bot 账号不能发文件）`,
     ].join('\n');
 
+    const localStickers = this.localStickerFiles();
+    this.hasLocalStickersCached = localStickers.length > 0;
+    const installedSets = await this.installedStickersVar();
+
     return {
       'telegram.account': authorized && account ? `你的 Telegram 账号是 ${name}，id ${account.id}。` : '尚未登录 Telegram。',
       'telegram.identity': identity,
@@ -1362,18 +1666,35 @@ export class TelegramWorld implements World {
       'telegram.resources': resources,
       'telegram.media': media,
       'telegram.stickers': (() => {
-        const dirs = this.resourceDirs();
-        const files = this.localStickerFiles();
-        const tags = this.stickerTagSummary(files);
-        const tagged = files
+        const tags = this.stickerTagSummary(localStickers);
+        const tagged = localStickers
           .map((file) => ({ file, tag: this.stickerTags.get(file.name) }))
           .filter((row) => row.tag && row.tag.size === row.file.size)
           .slice(0, 40)
           .map((row) => `- ${describeTag(row.file.name, row.tag)}`);
-        const head = `表情包：Telegram 包可搜索/安装/发送；本地表情目录 ${dirs.sticker || '未配置'}（共 ${tags.total} 个，已打标签 ${tags.tagged}，待标 ${tags.pending}）。`;
-        return [head, ...(tagged.length ? ['已打标签的本地表情（按意思挑）：', ...tagged] : ['本地表情还没打标签，可按需调用 telegram_tag_local_stickers。'])].join('\n');
+        const head = `表情包：Telegram 包可搜索/安装/发送（已装 ${installedSets.length} 套）；本地表情目录 ${dirs.sticker || '未配置'}（共 ${tags.total} 个，已打标签 ${tags.tagged}，待标 ${tags.pending}）。`;
+        const lines: string[] = [head];
+        if (installedSets.length) {
+          lines.push('已装 Telegram 贴纸包（合人设与气氛时可直接 telegram_send_sticker(to=..., short_name=短名) 偶尔配图）：');
+          for (const set of installedSets.slice(0, 10)) {
+            lines.push(`- ${cleanInline(set.title) || set.shortName}（短名 ${set.shortName}，${set.count} 张）`);
+          }
+          if (installedSets.length > 10) lines.push(`…还有 ${installedSets.length - 10} 套，用 telegram_list_stickers 看全`);
+        }
+        if (tagged.length) {
+          lines.push('已打标签的本地表情（按意思挑，合气氛时偶尔配合）：', ...tagged);
+        } else if (tags.total > 0) {
+          lines.push('本地表情还没打标签，可按需调用 telegram_tag_local_stickers。');
+        }
+        return lines.join('\n');
       })(),
-      'telegram.capabilities': TELEGRAM_TOOL_DECLS.map((tool) => tool.name).join('、'),
+      'telegram.capabilities': (() => {
+        const active = selectActiveTools(TELEGRAM_TOOL_DECLS, cfg.compactTools === true);
+        const list = active.map((tool) => tool.name).join('、');
+        return cfg.compactTools
+          ? `精简工具模式（已启用，共 ${active.length} 个核心工具）：${list}`
+          : list;
+      })(),
       'telegram.preferences': preferences,
     };
   }
@@ -1381,6 +1702,32 @@ export class TelegramWorld implements World {
   /** 会话变量：白名单 + 最近 15 个会话（60 秒缓存，避免每次前缀重建都打网络）。 */
   private convCache?: { at: number; text: string };
   private contactsCache?: { at: number; text: string };
+  private installedStickersCache?: { at: number; items: Array<{ shortName: string; title: string; count: number }> };
+  /** 轻量环境能力缓存（由 buildEnvVars 刷新，避免入站热路径重复扫盘或探测 ffmpeg）。 */
+  private hasFfmpegCached = false;
+  private hasLocalStickersCached = false;
+
+  /** 读取账号已装 Telegram 贴纸包列表（5 分钟缓存），便于模型无需额外调工具就知道手上有哪些包。 */
+  private async installedStickersVar(): Promise<Array<{ shortName: string; title: string; count: number }>> {
+    if (this.installedStickersCache && Date.now() - this.installedStickersCache.at < 300_000) {
+      return this.installedStickersCache.items;
+    }
+    if (
+      this.auth?.status().step !== 'authorized'
+      || !this.client
+      || typeof this.client.installedStickerSets !== 'function'
+    ) {
+      return [];
+    }
+    try {
+      const items = await this.client.installedStickerSets();
+      this.installedStickersCache = { at: Date.now(), items };
+      return items;
+    } catch (error) {
+      this.log.debug('读已装贴纸包失败（忽略）', { reason: errText(error) });
+      return this.installedStickersCache?.items ?? [];
+    }
+  }
 
   /**
    * 联系人变量：真实拉一次 `contacts.getContacts`，缓存 5 分钟。
@@ -1399,9 +1746,9 @@ export class TelegramWorld implements World {
       } else {
         lines.push(`联系人（共 ${list.length} 个，列出前 30 个）：`);
         for (const user of list.slice(0, 30)) {
-          const name = [user.firstName, user.lastName].filter(Boolean).join(' ') || String(user.id);
+          const name = cleanInline([user.firstName, user.lastName].filter(Boolean).join(' ')) || String(user.id);
           const meta = [
-            user.username ? `@${user.username}` : '',
+            user.username ? `@${cleanInline(user.username)}` : '',
             String(user.id),
             user.bot ? 'Bot' : '',
           ].filter(Boolean).join(' ');
@@ -1436,8 +1783,9 @@ export class TelegramWorld implements World {
           lines.push('最近会话：');
           for (const dialog of dialogs.slice(0, 15)) {
             const watched = (dialog.chat.id < 0 ? chats : users).has(dialog.chat.id) ? ' ✓监听' : '';
-            const handle = dialog.username ? ` @${dialog.username}` : '';
-            lines.push(`- ${dialog.chat.title ?? dialog.chat.id}${handle}（${dialog.chat.kind} ${dialog.chat.id}）${watched}`);
+            const handle = dialog.username ? ` @${cleanInline(dialog.username)}` : '';
+            const title = cleanInline(dialog.chat.title) || String(dialog.chat.id);
+            lines.push(`- ${title}${handle}（${dialog.chat.kind} ${dialog.chat.id}）${watched}`);
           }
         }
       } catch (error) {
@@ -1459,7 +1807,8 @@ export class TelegramWorld implements World {
       resolveChat: (raw) => this.resolveChat(raw),
       listChats: async ({ limit, kind, query }) => {
         this.assertReady();
-        const all = await this.client!.dialogs(limit);
+        const fetchLimit = kind || query ? Math.max(limit, 150) : limit;
+        const all = await this.client!.dialogs(fetchLimit);
         const needle = (query ?? '').toLowerCase();
         return all.filter((d) => {
           if (kind && d.chat.kind !== kind) return false;
@@ -1545,12 +1894,18 @@ export class TelegramWorld implements World {
       },
       unblockUser: async (user) => {
         this.assertReady();
-        try {
-          await this.client!.unblockUser(user);
-          return { status: 'done', message: `[拉黑] 已解除 ${this.chatLabel(user)}` };
-        } catch (error) {
-          return { status: 'denied', message: `[failed] 解除失败：${errText(error)}` };
-        }
+        const danger = await this.checkPolicy(user, 'danger');
+        if (danger.verdict === 'deny') return { status: 'denied', message: `[denied] ${danger.reason ?? '这里不能做这类操作'}` };
+        return this.guardOp(
+          'contact_write',
+          this.cfg.guard.blockUser,
+          `解除拉黑 ${this.chatLabel(user)}`,
+          String(user.id),
+          async () => {
+            await this.client!.unblockUser(user);
+            return `[拉黑] 已解除 ${this.chatLabel(user)}`;
+          },
+        );
       },
       blockedUsers: async (limit) => {
         this.assertReady();
@@ -1572,6 +1927,7 @@ export class TelegramWorld implements World {
       findLocalMedia: async (opts) => this.findLocalMedia(opts),
       registerLocalMedia: (input) => this.registerLocalMedia(input),
       sendText: async (chat, text, opts) => {
+        this.rescue.markTgReplied();
         this.assertReady();
         this.assertCanReach(chat);
         if (this.cfg.replyMode === 'review') {
@@ -1617,8 +1973,15 @@ export class TelegramWorld implements World {
         );
       },
       forwardMessages: async (from, ids, to) => {
+        this.rescue.markTgReplied();
         this.assertReady();
-        // 目标必须也在监听名单里（同 sendMessage 的理由）
+        // 源会话与目标会话都必须在监听白名单内，防止通过转发把名单外私聊/Saved Messages 泄露出去
+        if (!this.isAllowlisted(from)) {
+          return {
+            status: 'denied',
+            message: `[denied] 来源 ${this.chatLabel(from)} 不在监听名单里，不能转出其中的消息`,
+          };
+        }
         if (!this.isAllowlisted(to)) {
           return {
             status: 'denied',
@@ -1640,6 +2003,7 @@ export class TelegramWorld implements World {
         );
       },
       editMessage: async (chat, messageId, text) => {
+        this.rescue.markTgReplied();
         this.assertReady();
         try {
           await this.client!.editText(chat, messageId, text);
@@ -1649,6 +2013,7 @@ export class TelegramWorld implements World {
         }
       },
       react: async (chat, messageId, emoji) => {
+        this.rescue.markTgReplied();
         this.assertReady();
         try {
           await this.client!.react(chat, messageId, emoji);
@@ -1674,8 +2039,7 @@ export class TelegramWorld implements World {
         this.assertReady();
         const result = await this.client!.download(chat, messageId, this.sessionStore.paths.media);
         // 只有「模型吃这个 MIME」且「没超过上限」才把字节塞进回执——否则只给路径
-        const rawMime = result.mime;
-        const mime = rawMime === 'audio/opus' ? 'audio/ogg' : rawMime;
+        const mime = normalizeAudioMime(result.mime) ?? result.mime;
         const fits = !!mime && result.bytes <= this.cfg.maxMediaBytes;
         const accepted = fits && (this.host?.modelFacts.accepts(mime!) ?? false);
         if (!accepted) return result;
@@ -1733,15 +2097,15 @@ export class TelegramWorld implements World {
         return this.client!.folders();
       },
       sendAlbum: async (chat, filePaths, caption, opts) => {
+        this.rescue.markTgReplied();
         this.assertReady();
         this.assertCanReach(chat);
         if (!this.isAllowlisted(chat)) {
           return { kind: 'denied', message: `[denied] ${this.chatLabel(chat)} 不在监听名单里，不能主动发相册` };
         }
         const resolved = filePaths.map((path) => this.materializeSource(path).path);
-        // 整组都是唱歌目录里的产物 → 算表演，不走文件审批
-        const allSongs = resolved.length > 0 && resolved.every((path) => this.isSongDirPath(path));
-        const policy = await this.checkPolicy(chat, allSongs ? 'song' : 'file');
+        // 相册属于多图/视频文件外发，统一按 file 策略校验（不走唱歌目录免检）
+        const policy = await this.checkPolicy(chat, 'file');
         if (policy.verdict === 'deny') {
           return { kind: 'denied', message: `[denied] ${policy.reason ?? '这里不能发文件'}` };
         }
@@ -1769,15 +2133,20 @@ export class TelegramWorld implements World {
         return { kind: 'sent', messageIds: ids, resolved };
       },
       sendMedia: async (chat, filePath, opts) => {
+        this.rescue.markTgReplied();
         this.assertReady();
         this.assertCanReach(chat);
         if (!this.isAllowlisted(chat)) {
           return { kind: 'denied', message: `[denied] ${this.chatLabel(chat)} 不在监听名单里，不能主动发媒体` };
         }
-        // 先物化一次路径（避免 log:/mem: blob 重复落盘两份临时文件），再判是否为唱歌目录
+        // 先物化一次路径（避免 log:/mem: blob 重复落盘两份临时文件），再按真实音频校验决定 voice / song / file 策略
         const source = this.materializeSource(filePath);
-        // 唱歌目录里的产物算「表演」（song），不走文件审批；语音条算 voice（群里均直接放行）
-        const action: ActionKind = opts.asVoice ? 'voice' : this.isSongDirPath(source.path) ? 'song' : 'file';
+        // 只有真实音频文件才可享受 voice / song 免文件审批；防止任意文档改后缀 .ogg 或放进唱歌目录绕过策略
+        const action: ActionKind = opts.asVoice && isAudioFilePath(source.path)
+          ? 'voice'
+          : this.isSongDirPath(source.path)
+            ? 'song'
+            : 'file';
         const policy = await this.checkPolicy(chat, action);
         if (policy.verdict === 'deny') {
           return { kind: 'denied', message: `[denied] ${policy.reason ?? '这里不能发文件'}` };
@@ -1836,6 +2205,7 @@ export class TelegramWorld implements World {
         return { ...set, stickers: set.stickers.slice(0, Math.max(1, limit)) };
       },
       sendSticker: async (chat, shortName, opts) => {
+        this.rescue.markTgReplied();
         this.assertReady();
         this.assertCanReach(chat);
         if (!this.isAllowlisted(chat)) {
@@ -1869,6 +2239,7 @@ export class TelegramWorld implements World {
         return { status: 'done', message: 'ok' };
       },
       notifyOwner: async (text) => {
+        this.rescue.markTgReplied();
         const target = this.ownerIds()[0];
         if (!target) {
           // 留空或填错都不算错误：识别主人靠口令（Coo 自己知道），通知只是可选便利
@@ -1903,6 +2274,7 @@ export class TelegramWorld implements World {
         // 装卸贴纸包不设审批：纯本地列表操作，随时能改回去
         if (install) await this.client!.installStickerSet(name);
         else await this.client!.uninstallStickerSet(name);
+        this.installedStickersCache = undefined;
         this.envCache = undefined;
         return { status: 'done', message: `[表情包] ${install ? '已安装' : '已卸载'} ${name}` };
       },
@@ -1936,6 +2308,7 @@ export class TelegramWorld implements World {
           }))
           .filter((row) => byName.has(row.name));
         const saved = this.stickerTags.save(rows);
+        this.envCache = undefined;
         return { ...this.stickerTagSummary(files), saved };
       },
       searchGifs: async (query, limit) => {
@@ -1943,6 +2316,7 @@ export class TelegramWorld implements World {
         return (await this.client!.searchGifs(query)).slice(0, limit);
       },
       sendGif: async (chat, query, index, opts) => {
+        this.rescue.markTgReplied();
         this.assertReady();
         this.assertCanReach(chat);
         if (!this.isAllowlisted(chat)) {
@@ -1954,6 +2328,7 @@ export class TelegramWorld implements World {
         return { messageId: sent.messageId, ...(sent.title ? { title: sent.title } : {}) };
       },
       sendLocalSticker: async (chat, filePath, opts) => {
+        this.rescue.markTgReplied();
         this.assertReady();
         this.assertCanReach(chat);
         if (!this.isAllowlisted(chat)) {
@@ -1961,8 +2336,10 @@ export class TelegramWorld implements World {
         }
         const stickerDir = this.resourceDirs().sticker;
         if (!stickerDir) throw new Error('还没配置「表情包目录」，没法发本地表情（设置 → 媒体目录）');
+        // 模板 {{telegram.stickers}} 展示的是裸文件名（如 a.jpg），相对路径按表情包目录补全
+        const candidatePath = isAbsolute(filePath.trim()) ? filePath : join(stickerDir, filePath.trim());
         // 与 send_media 同一套发送校验：emoji 目录里放个符号链接也绕不过去
-        const resolved = resolveForSend(filePath, {
+        const resolved = resolveForSend(candidatePath, {
           roots: [stickerDir],
           denyDirs: [this.sessionStore.paths.dir],
           allowUnder: [this.sessionStore.paths.media],
@@ -2016,11 +2393,15 @@ export class TelegramWorld implements World {
       },
     });
 
+    // 方案 3：精简工具模式开启时仅暴露 10 个核心工具（describe.json 仍声明全量 47 个，符合 Cortico 子集约定）
+    const activeDefs = selectActiveTools(defs, this.cfg.compactTools === true);
+
     // S-11：把「谁让它做了什么」记进审计日志（默认关，只读工具跳过）
-    return withAudit(defs, (entry) => {
+    return withAudit(activeDefs, (entry) => {
       this.audit.write({
         tool: entry.tool,
         result: entry.result,
+        ...(entry.chatId !== undefined ? { chatId: entry.chatId } : {}),
         ...(entry.args ? { args: entry.args } : {}),
         ...(entry.outcome ? { outcome: entry.outcome } : {}),
       });
@@ -2093,38 +2474,58 @@ export class TelegramWorld implements World {
    * 回复本身不进模型上下文，避免把内部流程念出来。
    */
   private async handleOwnerReply(reply: OwnerReply, msg: Msg): Promise<void> {
-    const pending = this.approvals.latest();
-    if (!pending) return;
-    this.approvals.cancel(pending.code);
-
     const say = async (text: string): Promise<void> => {
       try {
         await this.client?.sendText({ id: msg.chatId, kind: msg.chatKind }, text);
       } catch (error) {
         this.log.warn('审批回执发送失败', { reason: errText(error) });
       }
+      await this.push(
+        {
+          type: 'telegram.approval',
+          text: `[审批] ${text}`,
+          meta: { chat_id: msg.chatId },
+          senderKey: `chat:${msg.chatId}`,
+          ts: new Date().toISOString(),
+        },
+        { deliver: false },
+      );
     };
+
+    const allPending = this.approvals.list();
+    if (!allPending.length) return;
+    // 多条待批准并存时绝不盲目批准最新一条，避免错批跨会话请求；改为列出清单请主人点码确认
+    if (allPending.length > 1) {
+      await say(`当前有 ${allPending.length} 条待确认，请按编号回复避免误批：\n${renderApprovals(allPending)}`);
+      return;
+    }
+
+    const pending = this.approvals.take(allPending[0]!.code);
+    if (!pending) {
+      await say('这条已经搁太久，作废了。');
+      return;
+    }
 
     const isFileSend = pending.kind === 'send_file';
 
     if (reply === 'deny') {
-      this.log.info('主人不同意，已取消', { kind: pending.kind });
-      await say(isFileSend ? '行，那就不发了。' : '行，那就不做了。');
-      return;
-    }
-
-    if (Date.now() > pending.expiresAt) {
-      await say('这条已经搁太久，作废了。');
+      this.log.info('主人不同意，已取消', { kind: pending.kind, code: pending.code });
+      this.audit.write({ tool: `approval:${pending.kind}`, result: 'denied', chatId: pending.target, approval: pending.code, outcome: pending.summary });
+      await say(`${isFileSend ? '行，那就不发了' : '行，那就不做了'}（已取消：${pending.summary}）。`);
       return;
     }
 
     try {
       const done = await pending.run();
-      this.log.info('主人同意，已执行', { kind: pending.kind, reply });
-      await say(reply === 'delegate' ? '那我看着办了。' : isFileSend ? '好，发了。' : '好，已经处理好了。');
+      this.log.info('主人同意，已执行', { kind: pending.kind, code: pending.code, reply });
+      this.audit.write({ tool: `approval:${pending.kind}`, result: 'done', chatId: pending.target, approval: pending.code, outcome: `${pending.summary} → ${done}` });
+      const head = reply === 'delegate' ? '那我看着办了' : isFileSend ? '好，发了' : '好，已经处理好了';
+      await say(`${head}（${pending.summary}）。`);
       this.log.debug('执行回执', { done });
     } catch (error) {
-      await say(`${isFileSend ? '没发出去' : '没办成'}：${errText(error)}`);
+      const reason = errText(error);
+      this.audit.write({ tool: `approval:${pending.kind}`, result: 'failed', chatId: pending.target, approval: pending.code, outcome: `${pending.summary} → ${reason}` });
+      await say(`${isFileSend ? '没发出去' : '没办成'}（${pending.summary}）：${reason}`);
     }
   }
 
@@ -2159,23 +2560,30 @@ export class TelegramWorld implements World {
       await reply('请带上审批码，例如「!ok A7F3」；用「!list」查看待批清单。');
       return;
     }
-    const pending = this.approvals.peek(code);
+    if (command.decision === 'no') {
+      const cancelled = this.approvals.take(code);
+      if (!cancelled) {
+        await reply(`没有待批准的 ${code}（可能已过期或被用过）。`);
+        return;
+      }
+      this.audit.write({ tool: `approval:${cancelled.kind}`, result: 'denied', chatId: cancelled.target, approval: code, outcome: cancelled.summary });
+      await reply(`已取消 ${code}：${cancelled.summary}`);
+      return;
+    }
+    // 原子 take：防止 peek 与 take 之间过期或被重复消费
+    const pending = this.approvals.take(code);
     if (!pending) {
-      this.approvals.cancel(code);
       await reply(`没有待批准的 ${code}（可能已过期或被用过）。`);
       return;
     }
-    if (command.decision === 'no') {
-      this.approvals.cancel(code);
-      await reply(`已取消 ${code}：${pending.summary}`);
-      return;
-    }
-    this.approvals.take(code);
     try {
       const receipt = await pending.run();
+      this.audit.write({ tool: `approval:${pending.kind}`, result: 'done', chatId: pending.target, approval: code, outcome: `${pending.summary} → ${receipt}` });
       await reply(`${code} 已执行：${receipt}`);
     } catch (error) {
-      await reply(`${code} 执行失败：${errText(error)}`);
+      const reason = errText(error);
+      this.audit.write({ tool: `approval:${pending.kind}`, result: 'failed', chatId: pending.target, approval: code, outcome: `${pending.summary} → ${reason}` });
+      await reply(`${code} 执行失败：${reason}`);
     }
   }
 
@@ -2247,9 +2655,12 @@ export class TelegramWorld implements World {
 
     if (/^-?\d+$/.test(text)) {
       const id = Number(text);
+      if (!Number.isSafeInteger(id) || id === 0) {
+        return { ok: false, error: `无效的会话 ID：${text}` };
+      }
       const kind: ChatRef['kind'] = id > 0
         ? 'user'
-        : this.client?.knownChatKind?.(id) ?? (text.startsWith('-100') ? 'channel' : 'group');
+        : this.client?.knownChatKind?.(id) ?? (isChannelId(id) ? 'channel' : 'group');
       return { ok: true, chat: { id, kind } };
     }
 
@@ -2361,7 +2772,7 @@ export class TelegramWorld implements World {
             { name: 'telegram.identity', description: zh ? '账号 + 连接状态 + 白名单规模' : 'Account, connection state, watch counts' },
             { name: 'telegram.conversations', description: zh ? '监听白名单 + 最近 15 个会话' : 'Watch list plus recent conversations', multiline: true },
             { name: 'telegram.contacts', description: zh ? '账号联系人（前 30 个，含 @用户名）' : 'Account contacts (first 30)', multiline: true },
-            { name: 'telegram.resources', description: zh ? '6 个本地资源目录的状态与最新文件' : 'Local resource directories with status', multiline: true },
+            { name: 'telegram.resources', description: zh ? '7 个本地资源目录的状态与最新文件' : 'Local resource directories with status', multiline: true },
             { name: 'telegram.media', description: zh ? '媒体能力、体积上限、语音条状态' : 'Media capabilities and limits', multiline: true },
             { name: 'telegram.stickers', description: zh ? '表情包能力（搜索/发送/收藏/装卸包）与本地目录' : 'Sticker capabilities and the local pack folder' },
             { name: 'telegram.capabilities', description: zh ? '当前真实开放的工具清单' : 'Tools actually exposed right now', multiline: true },
@@ -2384,8 +2795,23 @@ export class TelegramWorld implements World {
       note: '清除后需要重新登录；不影响电脑版与手机版上已登录的会话。',
       stat: () => (this.sessionStore.describe().present ? '已保存（0600）' : '未登录'),
       clear: async () => {
+        this.stopPresenceTimer();
+        this.rescue.reset(this.readLatestCursor());
+        if (this.auth) {
+          this.auth.markRevoked('已在存储管理中手动清除本地登录态');
+        }
         this.sessionStore.clear();
-        return '已清除本地登录态';
+        await this.client?.prepareLogin?.().catch(() => undefined);
+        this.approvals.clear();
+        this.botChatCache.clear();
+        this.ownMessageIds.clear();
+        this.quoteCache.clear();
+        this.quoteOutCache.clear();
+        this.convCache = undefined;
+        this.contactsCache = undefined;
+        this.installedStickersCache = undefined;
+        this.envCache = undefined;
+        return '已清除本地登录态并断开当前连接';
       },
     };
   }
@@ -2425,29 +2851,68 @@ export class TelegramWorld implements World {
         };
       },
       startLogin: async (phone) => this.requireAuth().startLogin(phone),
-      submitCode: async (code) => this.requireAuth().submitCode(code),
-      submitPassword: async (password) => this.requireAuth().submitPassword(password),
+      submitCode: async (code) => {
+        const status = await this.requireAuth().submitCode(code);
+        if (status.step === 'authorized') {
+          this.convCache = undefined;
+          this.contactsCache = undefined;
+          this.installedStickersCache = undefined;
+          this.envCache = undefined;
+          this.applyPresence();
+        }
+        return status;
+      },
+      submitPassword: async (password) => {
+        const status = await this.requireAuth().submitPassword(password);
+        if (status.step === 'authorized') {
+          this.convCache = undefined;
+          this.contactsCache = undefined;
+          this.installedStickersCache = undefined;
+          this.envCache = undefined;
+          this.applyPresence();
+        }
+        return status;
+      },
       logout: async () => {
+        this.stopPresenceTimer();
+        this.rescue.reset(this.readLatestCursor());
         const status = await this.requireAuth().logout();
+        this.approvals.clear();
         this.botChatCache.clear();
         this.ownMessageIds.clear();
         this.quoteCache.clear();
+        this.quoteOutCache.clear();
         this.convCache = undefined;
         this.contactsCache = undefined;
+        this.installedStickersCache = undefined;
         this.envCache = undefined;
         return status;
       },
       setCredentials: async (apiId, apiHash) => {
         const id = Number(apiId);
         const hash = apiHash.trim();
-        if (!Number.isInteger(id) || id <= 0) throw new Error('api_id 必须是正整数');
+        if (!Number.isInteger(id) || id <= 0 || id > 0x7fffffff) {
+          throw new Error('api_id 必须是正整数（1–2147483647）');
+        }
         const check = resolveCredentials({ apiId: id, apiHash: hash, env: () => undefined });
         if (!check.ok) {
           throw new Error(`${check.error}${check.detail ? `：${check.detail}` : ''}`);
         }
+        const prevId = this.ctx.secret('TG_API_ID');
         try {
           this.ctx.storeSecret('TG_API_ID', String(id));
-          this.ctx.storeSecret('TG_API_HASH', hash);
+          try {
+            this.ctx.storeSecret('TG_API_HASH', hash);
+          } catch (hashError) {
+            if (prevId) {
+              try {
+                this.ctx.storeSecret('TG_API_ID', prevId);
+              } catch {
+                // 回滚尽力而为
+              }
+            }
+            throw hashError;
+          }
         } catch (error) {
           throw new Error(`保存凭据失败：${error instanceof Error ? error.message : String(error)}`);
         }
@@ -2517,19 +2982,22 @@ export class TelegramWorld implements World {
         const list = isChat ? this.cfg.allowChats : this.cfg.allowUsers;
         const rest = (list ?? []).filter((entry) => entry.id !== id);
         const next = enabled ? [...rest, { id, enabled: true }] : rest;
-        this.ctx.persist(isChat ? { allowChats: next } : { allowUsers: next });
+        const patch: Record<string, unknown> = isChat ? { allowChats: next } : { allowUsers: next };
 
         // 光加白名单还不够：gate() 还看 watchGroup/watchChannel。
-        // 默认这两个是关的，不一起打开的话「点了没反应」——所以在这里顺手打开，并在回执里说明。
+        // 默认这两个是关的，不一起打开的话「点了没反应」——所以在这里顺手合并打开，并在回执里说明。
         const extra: string[] = [];
         if (enabled && kind === 'group' && !this.cfg.watchGroup) {
-          this.ctx.persist({ watchGroup: true });
+          patch.watchGroup = true;
           extra.push('群监听已打开');
         }
         if (enabled && kind === 'channel' && !this.cfg.watchChannel) {
-          this.ctx.persist({ watchChannel: true });
+          patch.watchChannel = true;
           extra.push('频道监听已打开');
         }
+        this.ctx.persist(patch as Record<string, never>);
+        this.convCache = undefined;
+        this.envCache = undefined;
         if (!enabled) return `已移出白名单：${id}`;
         return `已加入白名单：${id}${extra.length ? `（${extra.join('，')}）` : ''}`;
       },
@@ -2570,11 +3038,22 @@ export class TelegramWorld implements World {
             cleared.push(`${label}（${check.reason}）`);
             continue;
           }
+          // 额外拦截 Coopanion 部署目录、数据目录与本扩展敏感数据目录本身（或其祖先），防止暴露 .env / 记忆库 / session
+          const protectedDirs = [this.ctx.botDir, this.ctx.dataDir, this.sessionStore.paths.dir].filter(Boolean);
+          const hitsProtected = protectedDirs.some((prot) =>
+            realPathPrefix(check.path) === realPathPrefix(prot) || isPathInside(prot, check.path),
+          );
+          if (hitsProtected) {
+            next[kind as ResourceKind] = '';
+            cleared.push(`${label}（不能选部署根目录或数据根目录，请选具体子文件夹）`);
+            continue;
+          }
           next[kind as ResourceKind] = check.path;
           const hint = dirSizeHint(check.path);
           if (hint) notes.push(`${label}：${hint}`);
         }
         this.ctx.persist({ resources: next });
+        this.hasLocalStickersCached = this.localStickerFiles().length > 0;
         this.envCache = undefined;
         this.convCache = undefined;
         const configured = Object.values(next).filter(Boolean).length;
@@ -2584,13 +3063,25 @@ export class TelegramWorld implements World {
         return parts.join('；');
       },
       openDir: (kind) => {
+        if (!(RESOURCE_KINDS as readonly string[]).includes(kind)) {
+          return `未知资源类型：${String(kind)}`;
+        }
         const target = this.resourceDirs()[kind as ResourceKind];
         if (!target) return `${KIND_LABEL[kind as ResourceKind] ?? kind} 还没配置`;
         if (!existsSync(target)) return `目录不存在：${target}`;
+        try {
+          if (!statSync(target).isDirectory()) return `目标不是目录：${target}`;
+        } catch {
+          return `目录无法访问：${target}`;
+        }
         const command = process.platform === 'win32' ? 'explorer.exe'
           : process.platform === 'darwin' ? 'open' : 'xdg-open';
         try {
-          spawn(command, [target], { detached: true, stdio: 'ignore' }).unref();
+          const child = spawn(command, [target], { detached: true, stdio: 'ignore' });
+          child.on('error', (error) => {
+            this.log.warn('打开资源目录失败', { kind, reason: errText(error) });
+          });
+          child.unref();
           return `已打开 ${target}`;
         } catch (error) {
           return `打开失败：${errText(error)}`;
@@ -2636,8 +3127,19 @@ export class TelegramWorld implements World {
       },
       stickerTags: (action, payload) => {
         if (action === 'save') {
-          const entries = (payload ?? []) as Array<{ name: string; tags: string[]; usage: string; size: number }>;
+          if (!Array.isArray(payload)) throw new Error('标签数据必须是数组');
+          const filesByName = new Map(this.localStickerFiles().map((f) => [f.name, f.size]));
+          const entries = payload
+            .filter((row): row is Record<string, unknown> => !!row && typeof row === 'object')
+            .map((row) => ({
+              name: typeof row.name === 'string' ? row.name.trim() : '',
+              tags: Array.isArray(row.tags) ? row.tags.filter((t): t is string => typeof t === 'string') : [],
+              usage: typeof row.usage === 'string' ? row.usage : '',
+              size: typeof row.name === 'string' ? (filesByName.get(row.name.trim()) ?? Number(row.size ?? 0)) : 0,
+            }))
+            .filter((row) => row.name && (filesByName.size === 0 || filesByName.has(row.name)));
           const saved = this.stickerTags.save(entries);
+          this.envCache = undefined;
           return { ...this.stickerTagSummary(), saved };
         }
         return this.stickerTagSummary();
@@ -2649,10 +3151,12 @@ export class TelegramWorld implements World {
         const name = normalized.shortName;
         if (install) {
           await this.client!.installStickerSet(name);
+          this.installedStickersCache = undefined;
           this.envCache = undefined;
           return `已安装 ${name}`;
         }
         await this.client!.uninstallStickerSet(name);
+        this.installedStickersCache = undefined;
         this.envCache = undefined;
         return `已卸载 ${name}`;
       },
@@ -2662,6 +3166,9 @@ export class TelegramWorld implements World {
       }),
       saveBehavior: (patch) => {
         const zh = this.panelLanguage !== 'en';
+        // 行为页提交时会带全量 20 项，先记下旧值，只有真正发生变化才标重启或重置兜底态
+        const prevCompact = this.cfg.compactTools === true;
+        const prevRescue = this.cfg.autoRescueReply !== false;
         const { config, guard, changed } = applyBehaviorPatch(patch, zh);
         if (Object.keys(config).length) this.ctx.persist(config as Record<string, never>);
         if (Object.keys(guard).length) {
@@ -2674,15 +3181,22 @@ export class TelegramWorld implements World {
         if (config.approvalTtlMinutes !== undefined) {
           this.approvals.setTtlMs(Math.max(1, Number(this.cfg.approvalTtlMinutes) || 5) * 60_000);
         }
+        const rescueChanged = config.autoRescueReply !== undefined && Boolean(config.autoRescueReply) !== prevRescue;
+        if (rescueChanged) {
+          this.rescue.reset(this.readLatestCursor());
+        }
+        const needRestartNow = config.compactTools !== undefined && Boolean(config.compactTools) !== prevCompact;
+        if (needRestartNow) this.needsRestart = true;
         this.envCache = undefined;
+        const baseMsg = changed.length ? `已保存 ${changed.length} 项：${changed.join('；')}` : '没有改动';
         return {
-          message: changed.length ? `已保存 ${changed.length} 项：${changed.join('；')}` : '没有改动',
+          message: needRestartNow ? `${baseMsg}（精简工具模式需重启 World 后生效）` : baseMsg,
           values: behaviorValues(this.cfg, zh),
         };
       },
       restart: async () => {
-        this.needsRestart = false;
         await this.ctx.restart();
+        this.needsRestart = false;
       },
     };
   }
@@ -2697,9 +3211,28 @@ function errText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** 清理第三方名称/标题中的换行与控制字符，避免破坏单行事件或提示词结构。 */
+function cleanInline(text?: string): string {
+  return (text ?? '').replace(/[\r\n\u2028\u2029\t]+/g, ' ').trim();
+}
+
+/** 统一归一化音频 MIME（先去参数/转小写，再将 audio/opus 归为 audio/ogg）。 */
+function normalizeAudioMime(raw?: string): string | null {
+  const clean = (raw ?? '').trim().toLowerCase().split(';')[0]?.trim() ?? '';
+  if (!clean.startsWith('audio/')) return null;
+  return clean === 'audio/opus' ? 'audio/ogg' : clean;
+}
+
 function truncate(text: string, max: number): string {
   const value = text.replace(/\s+/g, ' ').trim();
-  return value.length <= max ? value : `${value.slice(0, max)}…`;
+  if (value.length <= max) return value;
+  let cut = max;
+  const prev = value.charCodeAt(cut - 1);
+  const next = value.charCodeAt(cut);
+  if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+    cut = Math.max(1, cut - 1);
+  }
+  return `${value.slice(0, cut)}…`;
 }
 
 /** 按待发文件类型匹配对应的 Telegram 输入状态动作（正在录音 / 正在发图 / 发视频 / 发文件）。 */

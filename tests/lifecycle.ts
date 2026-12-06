@@ -10,6 +10,8 @@ import { join } from 'node:path';
 
 import { telegramDefaults } from '../src/config.ts';
 import { TELEGRAM } from '../src/definition.ts';
+import { pickSafeThumb } from '../src/mtproto/client.ts';
+import { COMPACT_TOOL_NAMES } from '../src/tools.ts';
 import { TelegramWorld } from '../src/world.ts';
 
 let passed = 0;
@@ -322,6 +324,354 @@ async function main(): Promise<void> {
       );
 
       await w045.stop();
+    } finally {
+      rmSync(subDir, { recursive: true, force: true });
+    }
+  }
+
+  console.log('\n# v0.46.0 反代防控制台错发、精简工具集、watchSelf 白名单与缩略图防护');
+  {
+    const subDir = mkdtempSync(join(tmpdir(), 'tg-life-046-'));
+    try {
+      const events: Array<{ event: any; opts: any }> = [];
+      const host046 = {
+        ...host,
+        pushEvent: async (event: any, opts: any) => {
+          events.push({ event, opts });
+          return { ...event, cursor: events.length, origin: 'external' };
+        },
+      };
+
+      const cfg046: any = {
+        ...telegramDefaults(),
+        watchPrivate: true,
+        watchGroup: true,
+        watchSelf: 'echo',
+        inboundRouteHint: true,
+        compactTools: true,
+        mergeWindowMs: 0,
+        allowUsers: [{ id: 5064811594, enabled: true }],
+        allowChats: [{ id: -100999, enabled: true }],
+      };
+      const w046 = new TelegramWorld({
+        id: 'telegram',
+        cfg: cfg046,
+        timezone: 'Asia/Shanghai',
+        botName: 'probe',
+        botDir: subDir,
+        packageDir: subDir,
+        dataDir: subDir,
+        repoRoot: subDir,
+        secret: () => '',
+        storeSecret: () => {},
+        persist: () => {},
+        restart: async () => {},
+      } as any);
+      await w046.start(host046 as any);
+
+      // 1) compactTools=true 暴露精确 10 个核心工具，且 telegram.capabilities 同步精简
+      const compactList = w046.tools();
+      ok(
+        'compactTools=true 只暴露核心 10 个工具',
+        compactList.length === COMPACT_TOOL_NAMES.size
+          && compactList.every((t) => COMPACT_TOOL_NAMES.has(t.name)),
+        `count=${compactList.length}`,
+      );
+      const vars046 = await w046.envPromptVars();
+      ok(
+        'compactTools=true 时 telegram.capabilities 标注精简模式',
+        (vars046['telegram.capabilities'] ?? '').includes('精简工具模式'),
+        vars046['telegram.capabilities'],
+      );
+
+      // 2) inboundRouteHint=true 时唤醒型 TG 入站事件附带 telegram_send_message 路由提示
+      await (w046 as any).handleMessage({
+        chatId: 5064811594,
+        chatKind: 'user',
+        id: 1001,
+        date: Math.floor(Date.now() / 1000),
+        text: '已经回来啦',
+        senderId: 5064811594,
+        senderName: 'Fantasy',
+        out: false,
+      });
+      const routed = events.at(-1);
+      ok(
+        'inboundRouteHint=true 在私聊事件末尾附带 telegram_send_message 提示',
+        routed?.event?.text?.includes('telegram_send_message')
+          && routed?.event?.text?.includes('to="5064811594"')
+          && routed?.opts?.trigger === 'flush',
+        routed?.event?.text,
+      );
+
+      // 3) inboundRouteHint=false 热关闭后不再附加路由提示
+      cfg046.inboundRouteHint = false;
+      await (w046 as any).handleMessage({
+        chatId: 5064811594,
+        chatKind: 'user',
+        id: 1002,
+        date: Math.floor(Date.now() / 1000),
+        text: '测试关闭提示',
+        senderId: 5064811594,
+        senderName: 'Fantasy',
+        out: false,
+      });
+      const plain = events.at(-1);
+      ok(
+        'inboundRouteHint=false 热关闭后不附带路由提示',
+        plain?.event?.text?.includes('测试关闭提示') && !plain?.event?.text?.includes('telegram_send_message'),
+        plain?.event?.text,
+      );
+
+      // 4) watchSelf=echo 下：非白名单自发消息被忽略；viaClient=true 绝不二次唤醒（deliver: false）
+      const beforeSelf = events.length;
+      await (w046 as any).handleMessage({
+        chatId: 7777777,
+        chatKind: 'user',
+        id: 1003,
+        date: Math.floor(Date.now() / 1000),
+        text: '名单外私聊不该入库',
+        senderId: 999,
+        out: true,
+      });
+      ok('watchSelf 不入库白名单外会话', events.length === beforeSelf, `delta=${events.length - beforeSelf}`);
+
+      await (w046 as any).handleMessage({
+        chatId: 5064811594,
+        chatKind: 'user',
+        id: 1004,
+        date: Math.floor(Date.now() / 1000),
+        text: '我刚通过插件发的',
+        senderId: 999,
+        out: true,
+        viaClient: true,
+      });
+      const selfViaClient = events.at(-1);
+      ok(
+        'watchSelf=echo 下 viaClient=true 仅静默归档不回环唤醒',
+        selfViaClient?.event?.type === 'telegram.self' && selfViaClient?.opts?.deliver === false,
+        JSON.stringify(selfViaClient),
+      );
+
+      // 5) pickSafeThumb 拒绝无缩略图 / PhotoPathSize / 超大尺寸，放行合法小缩略图
+      ok('pickSafeThumb 空 thumbs 返回 null', pickSafeThumb({ className: 'MessageMediaDocument', document: { thumbs: [] } }) === null);
+      ok(
+        'pickSafeThumb 忽略 PhotoPathSize 防止回落整文件下载',
+        pickSafeThumb({ className: 'MessageMediaDocument', document: { thumbs: [{ className: 'PhotoPathSize', type: 'j' }] } }) === null,
+      );
+      ok(
+        'pickSafeThumb 忽略 VideoSize 动态预览',
+        pickSafeThumb({ className: 'MessageMediaDocument', document: { thumbs: [{ className: 'VideoSize', type: 'v', size: 1000 }] } }) === null,
+      );
+      ok(
+        'pickSafeThumb 拒绝超大尺寸缩略图',
+        pickSafeThumb({ className: 'MessageMediaDocument', document: { thumbs: [{ className: 'PhotoSize', type: 'm', size: 10 * 1024 * 1024 }] } }) === null,
+      );
+      const validThumb = { className: 'PhotoSize', type: 'm', size: 12000 };
+      ok(
+        'pickSafeThumb 选出合法 PhotoSize 缩略图',
+        pickSafeThumb({
+          className: 'MessageMediaDocument',
+          document: { thumbs: [{ className: 'PhotoStrippedSize', type: 'i' }, validThumb] },
+        }) === validThumb,
+      );
+
+      // 6) 方案 4 代码级硬兜底：纯 TG 唤醒且模型忘调工具直接输出正文 → 自动补发回原 TG 会话
+      const storeLog: any[] = [];
+      const rescueStore = {
+        get: (c: number) => storeLog.find((item) => item.cursor === c),
+        latestCursor: () => storeLog.length,
+        range: (q: { source?: string; fromCursor?: number; toCursor?: number }) =>
+          storeLog.filter((item) => {
+            if (q.source && item.source !== q.source) return false;
+            if (q.fromCursor !== undefined && item.cursor < q.fromCursor) return false;
+            if (q.toCursor !== undefined && item.cursor > q.toCursor) return false;
+            return true;
+          }),
+      };
+      (host046 as any).store = rescueStore;
+
+      const sentCalls: Array<{ chatId: number; chatKind: string; text: string; opts: any }> = [];
+      (w046 as any).client = {
+        state: () => ({ status: 'online', since: Date.now() }),
+        peerFloodedUntil: () => 0,
+        userInfo: async () => ({ id: 5064811594, firstName: 'Fantasy', bot: false }),
+        sendText: async (chat: any, text: string, opts: any = {}) => {
+          sentCalls.push({ chatId: chat.id, chatKind: chat.kind, text, opts });
+          return { chatId: chat.id, messageId: 900 + sentCalls.length, randomId: 1n, date: Math.floor(Date.now() / 1000) };
+        },
+        disconnect: async () => {},
+      };
+      (w046 as any).auth = { status: () => ({ step: 'authorized', account: { id: 999, firstName: 'Cafe' } }) };
+      cfg046.autoRescueReply = true;
+
+      // 6a) 模拟纯 TG 私聊唤醒 + 模型未调任何工具直接吐正文
+      const settledDm = {
+        cursor: 1,
+        type: 'telegram.message',
+        ts: new Date().toISOString(),
+        source: 'telegram',
+        origin: 'external' as const,
+        text: '[TG 私聊 5064811594] Fantasy: 已经回来啦',
+        meta: { chat_id: 5064811594, chat_kind: 'user', message_id: 1001 },
+      };
+      storeLog.push(settledDm);
+      w046.onEventsSettled([settledDm], 'delivered');
+      w046.onRunPhase({ state: 'model', round: 1, running: [], enteredAt: '' });
+      const tap046 = w046.outputTap();
+      ok('autoRescueReply=true 时提供 outputTap', Boolean(tap046));
+      tap046!.onEvent({ type: 'response.created' });
+      tap046!.onEvent({ type: 'response.output_text.delta', delta: '回来就好，外面冷，进屋先暖和暖和。' });
+      tap046!.onRoundEnd?.();
+      w046.onTurnEnded();
+      await new Promise((r) => setTimeout(r, 20));
+      ok(
+        '漏调工具输出正文自动补发回原 TG 私聊',
+        sentCalls.length === 1
+          && sentCalls[0]!.chatId === 5064811594
+          && sentCalls[0]!.text === '回来就好，外面冷，进屋先暖和暖和。',
+        JSON.stringify(sentCalls),
+      );
+
+      // 6b) 群聊唤醒漏调工具 → 补发回原群且自动带 replyToId 与 topicId
+      const settledGrp = {
+        cursor: 2,
+        type: 'telegram.message',
+        ts: new Date().toISOString(),
+        source: 'telegram',
+        origin: 'external' as const,
+        text: '[TG 群 -100999] Bob: @Cafe 在吗',
+        meta: { chat_id: -100999, chat_kind: 'group', topic_id: 15, message_id: 202 },
+      };
+      storeLog.push(settledGrp);
+      w046.onEventsSettled([settledGrp], 'delivered');
+      w046.onRunPhase({ state: 'model', round: 1, running: [], enteredAt: '' });
+      tap046!.onEvent({ type: 'response.created' });
+      tap046!.onEvent({ type: 'response.output_text.delta', delta: '在的，刚看到！' });
+      tap046!.onRoundEnd?.();
+      w046.onTurnEnded();
+      await new Promise((r) => setTimeout(r, 20));
+      ok(
+        '群聊漏调工具自动补发回原群并保留 replyToId 与 topicId',
+        sentCalls.length === 2
+          && sentCalls[1]!.chatId === -100999
+          && sentCalls[1]!.opts?.replyToId === 202
+          && sentCalls[1]!.opts?.topicId === 15,
+        JSON.stringify(sentCalls[1]),
+      );
+
+      // 6c) 若本轮已主动调用 telegram_send_message，收尾纯文本绝不重复补发
+      const settledDm2 = {
+        cursor: 3,
+        type: 'telegram.message',
+        ts: new Date().toISOString(),
+        source: 'telegram',
+        origin: 'external' as const,
+        text: '[TG 私聊 5064811594] Fantasy: 晚安',
+        meta: { chat_id: 5064811594, chat_kind: 'user', message_id: 1005 },
+      };
+      storeLog.push(settledDm2);
+      w046.onEventsSettled([settledDm2], 'delivered');
+      w046.onRunPhase({ state: 'model', round: 1, running: [], enteredAt: '' });
+      const sendTool046 = w046.tools().find((t) => t.name === 'telegram_send_message')!;
+      await sendTool046.handler({ to: '5064811594', text: '晚安好梦' }, { role: 'main', log } as any);
+      tap046!.onEvent({ type: 'response.created' });
+      tap046!.onEvent({ type: 'response.output_text.delta', delta: '已回复 Fantasy 晚安' });
+      tap046!.onRoundEnd?.();
+      w046.onTurnEnded();
+      await new Promise((r) => setTimeout(r, 20));
+      ok('主动调过 telegram_send_message 后收尾话不触发二次补发', sentCalls.length === 3, `count=${sentCalls.length}`);
+
+      // 6d) 混入 console.message 绝不劫持到 TG
+      storeLog.push({
+        cursor: 4,
+        type: 'console.message',
+        ts: new Date().toISOString(),
+        source: 'console',
+        origin: 'internal' as const,
+        text: '[console|PIN:480902] 别发给 TG',
+      });
+      const settledDm3 = {
+        cursor: 5,
+        type: 'telegram.message',
+        ts: new Date().toISOString(),
+        source: 'telegram',
+        origin: 'external' as const,
+        text: '[TG 私聊 5064811594] Fantasy: 还在吗',
+        meta: { chat_id: 5064811594, chat_kind: 'user', message_id: 1006 },
+      };
+      storeLog.push(settledDm3);
+      w046.onEventsSettled([settledDm3], 'delivered');
+      w046.onRunPhase({ state: 'model', round: 1, running: [], enteredAt: '' });
+      tap046!.onEvent({ type: 'response.created' });
+      tap046!.onEvent({ type: 'response.output_text.delta', delta: '好的明白，只在控制台说' });
+      tap046!.onRoundEnd?.();
+      w046.onTurnEnded();
+      await new Promise((r) => setTimeout(r, 20));
+      ok('混入 console.message 绝不把文本补发到 TG', sentCalls.length === 3, `count=${sentCalls.length}`);
+
+      // 6e) autoRescueReply=false 热关闭后沿用同一 tap 实例也不补发，且重新热开启后立即恢复工作
+      cfg046.autoRescueReply = false;
+      const settledDm4 = {
+        cursor: 6,
+        type: 'telegram.message',
+        ts: new Date().toISOString(),
+        source: 'telegram',
+        origin: 'external' as const,
+        text: '[TG 私聊 5064811594] Fantasy: 关着呢',
+        meta: { chat_id: 5064811594, chat_kind: 'user', message_id: 1007 },
+      };
+      storeLog.push(settledDm4);
+      w046.onEventsSettled([settledDm4], 'delivered');
+      w046.onRunPhase({ state: 'model', round: 1, running: [], enteredAt: '' });
+      tap046!.onEvent({ type: 'response.created' });
+      tap046!.onEvent({ type: 'response.output_text.delta', delta: '关掉后不应补发' });
+      tap046!.onRoundEnd?.();
+      w046.onTurnEnded();
+      await new Promise((r) => setTimeout(r, 20));
+      ok('autoRescueReply=false 热关闭后门控 tap 不触发补发', sentCalls.length === 3, `count=${sentCalls.length}`);
+
+      // 6f) saveBehavior 提交全量字段但未改动 compactTools 时，绝不误标 needsRestart
+      const saveRes = (await w046.webUi('zh').invoke!('behavior', 'save_behavior', [{
+        ownerUserId: 123456,
+        compactTools: cfg046.compactTools,
+        autoRescueReply: cfg046.autoRescueReply,
+      }])) as { message: string };
+      ok(
+        'saveBehavior 未改动 compactTools 时不误报需重启 World',
+        !saveRes.message.includes('重启') && (w046 as any).needsRestart === false,
+        saveRes.message,
+      );
+
+      // 7) 自然表达按能力感知：仅在具备贴纸/语音能力时才附带可选提醒，无能力时不强推
+      cfg046.inboundRouteHint = true;
+      (w046 as any).hasFfmpegCached = false;
+      (w046 as any).hasLocalStickersCached = false;
+      (w046 as any).installedStickersCache = undefined;
+      const plainHint = (w046 as any).appendRouteHint('[TG 私聊 5064811594] Fantasy: 你好', 5064811594, undefined, { expressive: true });
+      ok(
+        '无贴纸且无语音能力时不附加贴纸/语音提示',
+        !plainHint.includes('telegram_send_sticker') && !plainHint.includes('语音条'),
+        plainHint,
+      );
+      (w046 as any).client.installedStickerSets = async () => [{ shortName: 'CatPack', title: '小猫日常', count: 24 }];
+      (w046 as any).envCache = undefined;
+      const stickerVars = await w046.envPromptVars();
+      ok(
+        'telegram.stickers 直接列出已装 Telegram 贴纸包并使用正确参数名 short_name',
+        (stickerVars['telegram.stickers'] ?? '').includes('CatPack')
+          && (stickerVars['telegram.stickers'] ?? '').includes('小猫日常')
+          && (stickerVars['telegram.stickers'] ?? '').includes('short_name='),
+        stickerVars['telegram.stickers'],
+      );
+      const expressiveHint = (w046 as any).appendRouteHint('[TG 私聊 5064811594] Fantasy: 哈哈', 5064811594, undefined, { expressive: true });
+      ok(
+        '具备贴纸包时附带非强制贴纸可选提醒',
+        expressiveHint.includes('telegram_send_sticker') && expressiveHint.includes('非必需'),
+        expressiveHint,
+      );
+
+      await w046.stop();
     } finally {
       rmSync(subDir, { recursive: true, force: true });
     }

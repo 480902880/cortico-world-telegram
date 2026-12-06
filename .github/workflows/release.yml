@@ -31,7 +31,16 @@ jobs:
           cache: npm
 
       - name: 安装依赖
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
+
+      - name: 校验版本与标签一致
+        shell: bash
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref_name }}" != "v$VERSION" ]; then
+            echo "Tag ${{ github.ref_name }} 与 package.json 版本 v$VERSION 不一致！"
+            exit 1
+          fi
 
       - name: 校验（类型 + 测试 + 自描述 + 面板 + 产物新鲜度）
         run: npm run verify

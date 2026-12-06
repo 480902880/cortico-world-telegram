@@ -22,17 +22,33 @@ export interface FatalInfo {
 const PATTERNS: Array<{ test: RegExp; kind: FatalKind }> = [
   // 会话没了：被别处终止 / 过期 / 从设备列表移除
   { test: /AUTH_KEY_UNREGISTERED|SESSION_REVOKED|SESSION_EXPIRED|AUTH_KEY_INVALID/, kind: 'revoked' },
-  // 账号级封禁 / 注销
-  { test: /USER_DEACTIVATED_BAN|USER_DEACTIVATED|PHONE_NUMBER_BANNED|PHONE_NUMBER_INVALID/, kind: 'banned' },
+  // 账号级封禁 / 注销（注意：PHONE_NUMBER_INVALID 是手机号输入错误，不是封号，归登录错误不归致命）
+  { test: /USER_DEACTIVATED_BAN|USER_DEACTIVATED|PHONE_NUMBER_BANNED/, kind: 'banned' },
   // 同一个 authKey 被两处使用
   { test: /AUTH_KEY_DUPLICATED/, kind: 'duplicated' },
   // 被判定为骚扰（多发于主动联系陌生人）
   { test: /PEER_FLOOD/, kind: 'peer-flood' },
 ];
 
+/**
+ * 提取 teleproto / GramJS RPC 错误的完整可判别文本。
+ * teleproto 的 RPCError 子类把可读英文放在 `message`，把协议错误码（如 `SESSION_REVOKED`、`FLOOD_WAIT_42`）
+ * 放在 `errorMessage`（以及 `seconds`）。拼接两者确保所有错误分类器 100% 命中。
+ */
+export function extractRpcErrorText(error: unknown): string {
+  if (typeof error === 'string') return error;
+  if (!error || typeof error !== 'object') return String(error ?? '');
+  const e = error as { errorMessage?: unknown; message?: unknown; name?: unknown; seconds?: unknown };
+  const parts: string[] = [];
+  if (typeof e.errorMessage === 'string' && e.errorMessage) parts.push(e.errorMessage);
+  if (typeof e.message === 'string' && e.message && e.message !== e.errorMessage) parts.push(e.message);
+  if (typeof e.name === 'string' && e.name && e.name !== 'Error') parts.push(e.name);
+  return parts.join(' | ') || String(error);
+}
+
 /** 识别致命错误；不是致命错误返回 null（交由重试逻辑处理）。 */
-export function classifyFatal(message: string): FatalInfo | null {
-  const m = (message ?? '').toUpperCase();
+export function classifyFatal(errorOrMessage: unknown): FatalInfo | null {
+  const m = extractRpcErrorText(errorOrMessage).toUpperCase();
   if (!m) return null;
   for (const { test, kind } of PATTERNS) {
     if (!test.test(m)) continue;

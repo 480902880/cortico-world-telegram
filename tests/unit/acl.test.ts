@@ -38,10 +38,11 @@ function ok(name: string, cond: boolean, extra = ''): void {
 console.log('\n# 命令构造');
 {
   const steps = aclPlan('C:\\data\\session.txt', 'PC\\alice');
-  eq('两步', steps.length, 2);
-  eq('第一步关继承', steps[0]!.args, ['C:\\data\\session.txt', '/inheritance:r']);
-  ok('第二步是 grant:r', steps[1]!.args.includes('/grant:r'));
-  const grants = steps[1]!.args.slice(2);
+  eq('单步原子执行（避免空 DACL 锁死窗口）', steps.length, 1);
+  const args = steps[0]!.args;
+  ok('包含关继承 /inheritance:r', args.includes('/inheritance:r'), args.join(' '));
+  ok('包含 /grant:r', args.includes('/grant:r'), args.join(' '));
+  const grants = args.slice(args.indexOf('/grant:r') + 1);
   ok('给 SYSTEM 授权', grants.includes('*S-1-5-18:(F)'), grants.join(' '));
   ok('给管理员组授权', grants.includes('*S-1-5-32-544:(F)'), grants.join(' '));
   ok('给本人授权', grants.includes('PC\\alice:(F)'), grants.join(' '));
@@ -51,8 +52,16 @@ console.log('\n# 命令构造');
 console.log('\n# 没有用户名时不硬塞怪东西');
 {
   const steps = aclPlan('/tmp/session.txt', '   ');
-  eq('只剩两条授权', steps[1]!.args.length, 4);
-  ok('没有空用户条目', !steps[1]!.args.some((a) => a.trim() === ':(F)'), steps[1]!.args.join(' '));
+  const args = steps[0]!.args;
+  const grants = args.slice(args.indexOf('/grant:r') + 1);
+  eq('只剩两条授权', grants.length, 2);
+  ok('没有空用户条目', !args.some((a) => a.trim() === ':(F)'), args.join(' '));
+}
+
+console.log('\n# 不存在的文件直接跳过');
+{
+  const missing = await hardenFileAcl(join(tmpdir(), `tg-acl-missing-${Date.now()}.txt`));
+  ok('缺失文件返回 ok + skipped', missing.ok && missing.skipped === true, JSON.stringify(missing));
 }
 
 console.log('\n# 用户名形态');

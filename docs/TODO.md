@@ -1,8 +1,8 @@
-# 状态与剩余（2026-12-05 · v0.45.0）
+# 状态与剩余（2026-12-06 · v0.46.0）
 
 口径：**已实现（离线测过）** / **已实现 + 真机验证** / **未开始**
 
-规模：**47 工具 · 6 面板 · 7 资源目录 · 9 模板变量 · 43 组单测 + 契约 + 市场自检 + 生命周期**
+规模：**47 工具（支持 10 工具精简模式）· 6 面板 · 7 资源目录 · 9 模板变量 · 44 组单测 + 契约 + 市场自检 + 生命周期**
 
 ---
 
@@ -13,8 +13,8 @@ get_forum_topics（适配新 layer `messages.GetForumTopics`）· get_participan
 get_contacts · get_user_info（含共同群）· get_common_chats · add_contact · delete_contact ·
 block_user（记录 reason）· unblock_user · get_blocked · mute_chat · notify_owner · status
 
-**消息**：send_message（引用/话题/原生 `@提及` 实体/>4096 自动分段/动态输入状态）· read_messages（可按话题，上限 900）· search_messages ·
-get_message · edit_message · delete_message · forward_messages（支持超级群/频道）·
+**消息**：send_message（引用/话题/原生 `@提及` 实体/>4096 自动分段/动态输入状态）· read_messages（含时间戳，可按话题，工具上限 100 / 面板上限 900）· search_messages ·
+get_message · edit_message（支持原生 `@提及`）· delete_message · forward_messages（源与目标均须在白名单，支持超级群/频道）·
 send_reaction · get_reactions · mark_read
 
 **媒体**：download_media（12 字节头嗅探，图片与音频模型直附）· send_media（语音条自动转 ogg，唱歌目录独立放行，支持 `reply_to`/`topic` 与录音/传图/发视频/发文件动态状态）·
@@ -27,14 +27,15 @@ get_installed_stickers · fave_sticker · get_favorite_stickers · search_gifs �
 **日常**：pin_message · archive_chat · save_message（进 Saved Messages）· get_folders
 
 **网络与自动化**：**自动跟随系统代理 / 环境变量**（HTTP/HTTPS/SOCKS4/SOCKS5/MTProxy 动态切换，无需虚拟网卡 TUN）·
+**反代/弱模型防错回控制台（1+2+3+4 方案）**（入站唤醒就地路由锚点 `inboundRouteHint` + 渠道铁律提示词 + 10 核心工具精简模式 `compactTools` + 代码级 `outputTap` 漏调工具自动补发 `autoRescueReply`）·
 **模型自适应直听语音/音频**（零硬开关，实时按 `modelFacts.accepts` 附带或跳过并同步 `{{telegram.media}}`）·
-收到图片自动附给模型 · 视频/动态 GIF/动态贴纸/文件附缩略图 ·
-白名单群未触发消息静默归档（`deliver: false`）· 发送者与反应人名缓存 · `ownIds` 跨重启持久化（`state.json`）· 私聊/基础群撤回反查 ·
-消息合并窗口（受 maxAgeMs 约束）· 发送限流（串行排队，1s/会话、20/分钟）· FloodWait 分级重试 · 断线重连钩子与补课 · 媒体缓存定时清理 ·
+收到图片自动附给模型 · 视频/动态 GIF/动态贴纸/文件仅在存在 ≤2 MB 有效缩略图时附预览帧 ·
+白名单群未触发消息静默归档（`deliver: false`）· 发送者与反应人名缓存 · `ownIds` 跨重启持久化（`state.json`）· 私聊/基础群/超级群撤回反查 ·
+消息合并窗口（按 `(chatId, topicId)` 分桶，受 maxAgeMs 约束）· 发送限流（串行排队，1s/会话、20/分钟）· FloodWait 分级重试 · 断线重连钩子与补课 · 媒体缓存定时清理 ·
 可选审计日志（`audit.jsonl`，默认关）
 
-**界面**：登录（含依赖自检与一键安装、登出/失效原地重登）· 会话（双击看最近 100 条，可调 10–900）·
-媒体目录（7 目录 + 防宽目录校验 + 缓存卡片）· 表情包（数量 + 标签进度 + 装卸）· 行为（17 项热生效）· 状态
+**界面**：登录（含依赖自检与一键安装、登出/失效原地重登、密码框 `api_hash`）· 会话（双击看最近 100 条，可调 10–900）·
+媒体目录（7 目录 + 防宽目录与数据目录校验 + 缓存卡片）· 表情包（数量 + 标签进度 + 装卸）· 行为（20 项开关）· 状态
 
 ---
 
