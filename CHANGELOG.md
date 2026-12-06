@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## 0.46.1 — 文档整理与跨平台测试修复
+
+- 精简 `README.md`、`CHANGELOG.md`、`SECURITY.md`、`src/prompt/ENV_PROMPT.md` 及 `docs/` 文档表述。
+- 修复 Linux 环境下 `tests/unit/deps.test.ts` 的 `file://` URL 构造（改用 `pathToFileURL`）与 `tests/unit/resources-guard.test.ts` 的跨平台目录断言。
+
 ## 0.46.0 — 回复渠道保护、兼容性增强与协议/安全修复
 
 ### 回复渠道保护与模型兼容
